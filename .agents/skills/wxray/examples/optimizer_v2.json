@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "target_backend": "metal_or_neon",
+  "checkpoint": "/path/to/checkpoint",
+  "tensor_group": "layers.*.mlp.experts.*.{gate,up,down}_proj.scales",
+  "proposer": {
+    "provider": "mlx-serve",
+    "base_url": "http://127.0.0.1:8080/v1",
+    "model": "Inkling-2-Mini",
+    "concurrency": 8,
+    "max_prompt_tokens": 3500,
+    "max_tokens": 4096,
+    "reasoning_effort": "low",
+    "truncation_rescue_prefill": true
+  },
+  "objectives": {
+    "must_be_bit_exact": true,
+    "target_max_bpw": 2.05,
+    "min_neon_unpack_gbps": 35.0,
+    "max_metal_tok_s_regression_pct": 0.0,
+    "use_shared_col_mode": true
+  }
+}

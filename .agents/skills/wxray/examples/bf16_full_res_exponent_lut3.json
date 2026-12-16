@@ -1,0 +1,19 @@
+{
+  "name": "bf16_full_res_exponent_lut3_oob",
+  "target_match": "*",
+  "scope": "per_tensor",
+  "pipeline": [
+    { "op": "bf16_exponent_split" },
+    {
+      "op": "lut_oob",
+      "index_bits": 3,
+      "table_entries": 8,
+      "escape_record": { "index_type": "uint16", "value_type": "uint8", "packing": "soa_aligned_16b" },
+      "subtile_elements": 65536
+    },
+    { "op": "align_pad", "boundary_bytes": 128 }
+  ],
+  "constraints": {
+    "require_bit_exact_sha256": true
+  }
+}

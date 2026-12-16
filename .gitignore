@@ -1,0 +1,37 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# CMake / scikit-build / native artifacts
+build/
+dist/
+wheelhouse/
+*.egg-info/
+*.so
+*.dylib
+*.dll
+*.air
+*.metallib
+CMakeCache.txt
+CMakeFiles/
+
+# OS & editor files
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Scratch run outputs
+runs/
+wxray_triage_out/
+eval_neon/
+eval_metal/

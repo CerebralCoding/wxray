@@ -1,0 +1,20 @@
+{
+  "name": "tiled_pfor128_m2",
+  "target_match": "layers.*.mlp.experts.*.{gate,up,down}_proj.scales",
+  "scope": "per_tensor",
+  "pipeline": [
+    {
+      "op": "pfor_tiled",
+      "tile_elements": 128,
+      "max_exceptions": 2
+    },
+    {
+      "op": "align_pad",
+      "boundary_bytes": 64
+    }
+  ],
+  "constraints": {
+    "max_static_escape_buffer_bytes_per_expert": 16384,
+    "require_bit_exact_sha256": true
+  }
+}

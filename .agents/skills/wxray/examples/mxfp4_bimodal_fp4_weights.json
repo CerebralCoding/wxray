@@ -1,0 +1,18 @@
+{
+  "name": "mxfp4_bimodal_fp4_block32",
+  "target_match": "layers.*.mlp.experts.*.{gate,up,down}_proj.weight",
+  "scope": "per_tensor",
+  "pipeline": [
+    {
+      "op": "bimodal_fp4_block32",
+      "max_top_outliers": 1
+    },
+    {
+      "op": "align_pad",
+      "boundary_bytes": 128
+    }
+  ],
+  "constraints": {
+    "require_bit_exact_sha256": true
+  }
+}

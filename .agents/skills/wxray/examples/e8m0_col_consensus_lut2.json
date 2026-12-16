@@ -1,0 +1,25 @@
+{
+  "name": "e8m0_col_consensus_lut2_oob",
+  "target_match": "layers.*.mlp.experts.*.{gate,up,down}_proj.scales",
+  "scope": "per_expert",
+  "shared_scope_context": {
+    "type": "per_layer_role_col_mode",
+    "max_bytes_per_layer": 768
+  },
+  "pipeline": [
+    { "op": "sub_shared_col_mode", "wrap": "uint8" },
+    {
+      "op": "lut_oob",
+      "index_bits": 2,
+      "table_entries": 4,
+      "escape_record": { "index_type": "uint16", "value_type": "uint8", "packing": "soa_aligned_16b" },
+      "subtile_elements": 65536
+    },
+    { "op": "align_pad", "boundary_bytes": 128 }
+  ],
+  "constraints": {
+    "max_escape_rate_p99": 0.005,
+    "max_static_escape_buffer_bytes_per_expert": 8192,
+    "require_bit_exact_sha256": true
+  }
+}

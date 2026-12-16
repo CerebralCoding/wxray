@@ -1,0 +1,421 @@
+"""High-level probe execution orchestrator across equivalence groups (including GGUF block de-interleaving)."""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from weight_xray import _wxray_core
+from weight_xray.catalog import CheckpointCatalog, EquivalenceGroup, TensorMeta
+from weight_xray.diagnostics import synthesize_group_diagnosis
+from weight_xray.sim_dsl import tensor_meta_to_native_dict
+
+
+def _prepare_native_descriptors(
+    tensors: list[TensorMeta],
+    scratch_dir: Path | None = None,
+    full: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Converts TensorMeta objects to native C++ descriptors.
+    For GGUF interleaved block tensors (Q4_0, Q8_0, MXFP4), extracts virtual weight & scale sub-streams
+    into a temporary scratch file so P1-P6 operate on pure canonical sub-streams.
+    """
+    if not tensors:
+        return [], []
+
+    first_dt = tensors[0].logical_dtype
+    if not first_dt.startswith("gguf_"):
+        max_sample_slab = 8 * 1024 * 1024
+        out_descs: list[dict[str, Any]] = []
+        for t in tensors:
+            d = tensor_meta_to_native_dict(t)
+            if (not full) and t.byte_length > max_sample_slab:
+                row_bytes = max(1, t.byte_length // max(1, t.rows))
+                if row_bytes <= max_sample_slab:
+                    keep_rows = max(1, max_sample_slab // row_bytes)
+                    d["rows"] = keep_rows
+                    d["byte_length"] = keep_rows * row_bytes
+                else:
+                    d["rows"] = 1
+                    d["byte_length"] = max_sample_slab
+            out_descs.append(d)
+        return out_descs, []
+
+    if scratch_dir is None:
+        scratch_dir = Path(tempfile.mkdtemp(prefix="wxray_gguf_"))
+
+    weight_descs: list[dict[str, Any]] = []
+    scale_descs: list[dict[str, Any]] = []
+
+    for idx, t in enumerate(tensors):
+        with open(t.shard_path, "rb") as f:
+            f.seek(t.byte_offset)
+            # Limit de-interleave materialization to 4 MB per GGUF tensor in sample sweeps
+            raw = f.read(min(t.byte_length, 4 * 1024 * 1024))
+
+        if t.logical_dtype == "gguf_q4_0":
+            # 18-byte block: 2B fp16 scale + 16B packed 4-bit quants (32 weights)
+            blk_sz = 18
+            n_blk = len(raw) // blk_sz
+            s_bytes = bytearray(n_blk * 2)
+            w_bytes = bytearray(n_blk * 16)
+            for b in range(n_blk):
+                base = b * blk_sz
+                s_bytes[b * 2 : b * 2 + 2] = raw[base : base + 2]
+                w_bytes[b * 16 : b * 16 + 16] = raw[base + 2 : base + 18]
+            w_dt, s_dt = "uint4", "fp16"
+        elif t.logical_dtype == "gguf_mxfp4":
+            # 17-byte block: 1B E8M0 scale + 16B packed FP4 E2M1 weights
+            blk_sz = 17
+            n_blk = len(raw) // blk_sz
+            s_bytes = bytearray(n_blk)
+            w_bytes = bytearray(n_blk * 16)
+            for b in range(n_blk):
+                base = b * blk_sz
+                s_bytes[b] = raw[base]
+                w_bytes[b * 16 : b * 16 + 16] = raw[base + 1 : base + 17]
+            w_dt, s_dt = "fp4_e2m1", "e8m0_u8"
+        elif t.logical_dtype == "gguf_q8_0":
+            # 34-byte block: 2B fp16 scale + 32B int8 quants
+            blk_sz = 34
+            n_blk = len(raw) // blk_sz
+            s_bytes = bytearray(n_blk * 2)
+            w_bytes = bytearray(n_blk * 32)
+            for b in range(n_blk):
+                base = b * blk_sz
+                s_bytes[b * 2 : b * 2 + 2] = raw[base : base + 2]
+                w_bytes[b * 32 : b * 32 + 32] = raw[base + 2 : base + 34]
+            w_dt, s_dt = "int8", "fp16"
+        else:
+            # Generic fallback: analyze raw bytes as uint8
+            weight_descs.append(
+                {
+                    "name": t.name,
+                    "shard_path": t.shard_path,
+                    "byte_offset": t.byte_offset,
+                    "byte_length": t.byte_length,
+                    "rows": t.rows,
+                    "cols": max(1, t.byte_length // max(1, t.rows)),
+                    "logical_dtype": "uint8",
+                    "layer_idx": t.layer_idx,
+                    "expert_idx": t.expert_idx,
+                    "proj_role": t.proj_role,
+                }
+            )
+            continue
+
+        wf = scratch_dir / f"w_{idx}.bin"
+        sf = scratch_dir / f"s_{idx}.bin"
+        wf.write_bytes(w_bytes)
+        sf.write_bytes(s_bytes)
+
+        w_cols = max(32, t.cols)
+        w_elems = len(w_bytes) * 2 if w_dt in ("uint4", "fp4_e2m1") else len(w_bytes)
+        w_rows = max(1, w_elems // w_cols)
+
+        s_cols = max(1, w_cols // 32)
+        s_elems = len(s_bytes) // (2 if s_dt == "fp16" else 1)
+        s_rows = max(1, s_elems // s_cols)
+
+        weight_descs.append(
+            {
+                "name": t.name,
+                "shard_path": str(wf),
+                "byte_offset": 0,
+                "byte_length": len(w_bytes),
+                "rows": w_rows,
+                "cols": w_cols,
+                "logical_dtype": w_dt,
+                "layer_idx": t.layer_idx,
+                "expert_idx": t.expert_idx,
+                "proj_role": t.proj_role,
+            }
+        )
+        scale_descs.append(
+            {
+                "name": t.name + ".scales",
+                "shard_path": str(sf),
+                "byte_offset": 0,
+                "byte_length": len(s_bytes),
+                "rows": s_rows,
+                "cols": s_cols,
+                "logical_dtype": s_dt,
+                "layer_idx": t.layer_idx,
+                "expert_idx": t.expert_idx,
+                "proj_role": t.proj_role,
+            }
+        )
+
+    return weight_descs, scale_descs
+
+
+def analyze_equivalence_group(
+    catalog: CheckpointCatalog,
+    grp: EquivalenceGroup,
+    enabled_probes: set[str],
+    full: bool = False,
+    seed: int = 1017,
+    couple_weights_pattern: str | None = None,
+    allow_permutations: bool = False,
+    p7_chunks: list[str] | None = None,
+    p7_filters: list[str] | None = None,
+    p7_codecs: list[str] | None = None,
+    p7_dicts: list[str] | None = None,
+    disk_bw_gbps: float = 7.5,
+    multi_threads: int = 4,
+    num_threads: int = 0,
+) -> tuple[dict[str, Any], list[str]]:
+    sampled = catalog.sample_tensors(grp.tensors, full=full, seed=seed)
+    primary_descs, gguf_scale_descs = _prepare_native_descriptors(sampled, full=full)
+
+    probes_out: dict[str, Any] = {}
+    if not primary_descs:
+        return probes_out, ["Empty equivalence group."]
+
+    need_p123 = bool(enabled_probes & {"P1", "P2", "P3"})
+    if need_p123:
+        r123 = dict(_wxray_core.run_p1_p2_p3(primary_descs, num_threads, True))
+        if "P1" in enabled_probes:
+            probes_out["p1_bitplanes"] = dict(r123["p1_bitplanes"])
+        if "P2" in enabled_probes:
+            probes_out["p2_support"] = dict(r123["p2_support"])
+        if "P3" in enabled_probes:
+            probes_out["p3_lut_curves"] = dict(r123["p3_lut_curves"])
+
+    if "P4" in enabled_probes:
+        probes_out["p4_spatial"] = dict(_wxray_core.run_p4(primary_descs, num_threads, True))
+
+    if "P5" in enabled_probes:
+        w_descs: list[dict[str, Any]] = []
+        s_descs: list[dict[str, Any]] = []
+
+        if gguf_scale_descs:
+            w_descs = primary_descs
+            s_descs = gguf_scale_descs
+        elif grp.role == "quant_scale":
+            s_descs = primary_descs
+            w_pat = couple_weights_pattern or grp.coupled_weight_pattern
+            if w_pat:
+                w_groups = catalog.match_groups(w_pat)
+                for wg in w_groups:
+                    ws = catalog.sample_tensors(wg.tensors, full=full, seed=seed)
+                    w_descs.extend(tensor_meta_to_native_dict(t) for t in ws)
+            else:
+                for t in sampled:
+                    if t.coupled_weight_name and t.coupled_weight_name in catalog.tensor_by_name:
+                        w_descs.append(tensor_meta_to_native_dict(catalog.tensor_by_name[t.coupled_weight_name]))
+        elif grp.role == "quant_weight" or grp.logical_dtype in ("fp4_e2m1", "uint4", "int4", "fp8_e4m3"):
+            w_descs = primary_descs
+            # Automatically find matching scale tensors if present
+            for t in sampled:
+                stem = t.name.rsplit(".", 1)[0]
+                st = (
+                    catalog.tensor_by_name.get(t.name + "_scale")
+                    or catalog.tensor_by_name.get(t.name + "_scales")
+                    or catalog.tensor_by_name.get(stem + ".scales")
+                    or catalog.tensor_by_name.get(stem + ".weight_scale")
+                    or catalog.tensor_by_name.get(stem + ".scale")
+                )
+                if st is not None:
+                    s_descs.append(tensor_meta_to_native_dict(st))
+
+        if w_descs:
+            probes_out["p5_coupled_weights"] = dict(
+                _wxray_core.run_p5(
+                    w_descs,
+                    s_descs,
+                    grp.quant_block_size,
+                    allow_permutations,
+                    num_threads,
+                    True,
+                )
+            )
+
+    if "P6" in enabled_probes:
+        probes_out["p6_consensus"] = dict(_wxray_core.run_p6(primary_descs, num_threads, True))
+
+    if "P7" in enabled_probes:
+        # For P7 on GGUF, benchmark actual physical on-disk interleaved bytes
+        p7_descs = [tensor_meta_to_native_dict(t) for t in sampled] if grp.logical_dtype.startswith("gguf_") else primary_descs
+        chunks = p7_chunks or ["16k", "expert"]
+        filters = p7_filters or ["raw", "field_split", "byte_shuffle", "bitshuffle", "col_xor"]
+        codecs = p7_codecs or ["lz4", "lzbitmap", "lzfse", "huf0", "turbopfor", "zstd1", "zstd3", "zstd19"]
+        dicts = p7_dicts or ["none", "layer_zdict", "consensus_prefix", "layer_shared_table"]
+        max_eval = (1 * 1024 * 1024) if not full else (16 * 1024 * 1024)
+        p7_res = [
+            dict(r)
+            for r in _wxray_core.run_p7(
+                p7_descs, chunks, filters, codecs, dicts, disk_bw_gbps, multi_threads, max_eval
+            )
+        ]
+        probes_out["p7_codec_all"] = p7_res
+        pareto = [r for r in p7_res if r.get("is_pareto")]
+        if p7_res:
+            best_ratio = max(p7_res, key=lambda r: float(r["ratio"]))
+            if best_ratio not in pareto:
+                pareto.append(best_ratio)
+        probes_out["p7_codec_pareto"] = pareto if pareto else p7_res[:8]
+
+    diagnosis = synthesize_group_diagnosis(grp.total_bytes, grp.logical_dtype, probes_out)
+    return probes_out, diagnosis
+
+
+def _dtype_physical_bits(logical_dtype: str) -> float:
+    if logical_dtype in ("fp4_e2m1", "int4", "uint4", "gguf_q4_0", "gguf_mxfp4"):
+        return 4.0
+    if logical_dtype in ("bf16", "fp16", "int16", "uint16"):
+        return 16.0
+    if logical_dtype in ("fp32", "int32", "uint32"):
+        return 32.0
+    return 8.0
+
+
+def compute_group_footprint_estimates(grp: EquivalenceGroup, probes: dict[str, Any]) -> dict[str, Any]:
+    """Computes concrete Before -> After byte sizes for a single equivalence group across
+    (1) branchless in-RAM GPU/SIMD primitives, (2) fast off-the-shelf P7 codecs, and (3) empirical/H0 floor.
+    """
+    raw_bytes = grp.total_bytes
+    p1 = probes.get("p1_bitplanes") or {}
+    p3 = probes.get("p3_lut_curves") or {}
+    p4 = probes.get("p4_spatial") or {}
+    p5 = probes.get("p5_coupled_weights") or {}
+    p6 = probes.get("p6_consensus") or {}
+    p7 = probes.get("p7_codec_all") or probes.get("p7_codec_pareto") or []
+
+    phys_bw = float(p1.get("physical_bit_width") or _dtype_physical_bits(grp.logical_dtype))
+    best_simd_bpw = phys_bw
+    simd_mech = "raw passthrough"
+
+    # 1. Direct OOB LUT (8-bit / 4-bit streams)
+    if phys_bw <= 8.0:
+        for c in p3.get("oob_curves") or []:
+            bpw = float(c.get("effective_bpw", phys_bw))
+            if bpw < best_simd_bpw:
+                best_simd_bpw = bpw
+                simd_mech = f"{c['index_bits']}b OOB LUT"
+
+        if p6.get("has_moe_consensus"):
+            for key, lbl in (("after_col_mode_oob_k4", "2b OOB LUT + ColMode"), ("after_col_mode_oob_k2", "1b OOB LUT + ColMode")):
+                sub = p6.get(key) or {}
+                bpw = float(sub.get("effective_bpw", phys_bw))
+                if 0.0 < bpw < best_simd_bpw:
+                    best_simd_bpw = bpw
+                    simd_mech = lbl
+
+        for tf in p4.get("tiled_pfor") or []:
+            for mk, mlbl in (("for_bpw", "FoR"), ("pfor_m1_bpw", "PFOR(m=1)"), ("pfor_m2_bpw", "PFOR(m=2)")):
+                bpw = float(tf.get(mk, phys_bw))
+                if 0.0 < bpw < best_simd_bpw:
+                    best_simd_bpw = bpw
+                    simd_mech = f"{tf.get('tile', 'tiled')} {mlbl}"
+
+    # 2. Bimodal 3b/4b block32 coding (strictly on 4-bit weight groups, never on 8-bit FP8 or scale groups)
+    if phys_bw == 4.0 and p5:
+        bm_bpw = float(p5.get("bimodal_effective_bpw", phys_bw))
+        if 0.0 < bm_bpw < best_simd_bpw:
+            best_simd_bpw = bm_bpw
+            simd_mech = "bimodal 3b/4b block32"
+
+    # 3. Full-resolution BF16 (16-bit) & FP32 (32-bit): ZipNN-style 8-bit exponent split + branchless 3b/4b OOB LUT
+    if grp.logical_dtype in ("bf16", "fp32") and p1:
+        exp_h0 = float(p1.get("exponent_entropy_bits", 8.0))
+        mant_raw_bits = phys_bw - 8.0
+        if exp_h0 <= 2.9:
+            cand_bpw = mant_raw_bits + max(exp_h0 + 0.45, 3.15)
+            if cand_bpw < best_simd_bpw:
+                best_simd_bpw = cand_bpw
+                simd_mech = f"{grp.logical_dtype.upper()} exp-split + 3b OOB LUT"
+        elif exp_h0 <= 4.0:
+            cand_bpw = mant_raw_bits + max(exp_h0 + 0.45, 4.15)
+            if cand_bpw < best_simd_bpw:
+                best_simd_bpw = cand_bpw
+                simd_mech = f"{grp.logical_dtype.upper()} exp-split + 4b OOB LUT"
+
+    if best_simd_bpw >= phys_bw * 0.99:
+        best_simd_bpw = phys_bw
+        simd_mech = "raw passthrough"
+    simd_after_bytes = min(raw_bytes, int(round(raw_bytes * (best_simd_bpw / max(1.0, phys_bw)))))
+
+    # Fast off-the-shelf P7 codecs (excluding slow archival zstd12/19)
+    fast_p7 = [r for r in p7 if str(r.get("codec")) not in ("zstd12", "zstd19", "zstd_long27")]
+    if fast_p7:
+        best_fast = max(fast_p7, key=lambda r: float(r["ratio"]))
+        fast_ratio = max(1.0, float(best_fast["ratio"]))
+        fast_after_bytes = int(round(raw_bytes / fast_ratio))
+        dict_s = "" if best_fast["dict"] == "none" else f"+{best_fast['dict']}"
+        fast_mech = f"{best_fast['filter']}+{best_fast['codec']}{dict_s}" if fast_ratio > 1.01 else "raw passthrough"
+    else:
+        fast_after_bytes = simd_after_bytes
+        fast_mech = simd_mech
+
+    # Empirical / Shannon lossless ceiling
+    ceil_bytes = min(simd_after_bytes, fast_after_bytes)
+    if p7:
+        max_r = max(1.0, max(float(r["ratio"]) for r in p7))
+        ceil_bytes = min(ceil_bytes, int(round(raw_bytes / max_r)))
+    if p3:
+        h0 = float(p3.get("global_h0_bpw", phys_bw))
+        if phys_bw == 32.0 and p1.get("exponent_entropy_bits"):
+            # p3 samples upper 16 BF16 bits on FP32; lower 16 mantissa bits carry ~16b
+            h0 = min(32.0, h0 + 16.0)
+        if 0.0 < h0 < phys_bw:
+            ceil_bytes = min(ceil_bytes, int(round(raw_bytes * (h0 / phys_bw))))
+
+    return {
+        "physical_bpw": phys_bw,
+        "before_bytes": raw_bytes,
+        "simd_after_bytes": simd_after_bytes,
+        "simd_saved_bytes": max(0, raw_bytes - simd_after_bytes),
+        "simd_effective_bpw": round((simd_after_bytes / max(1, raw_bytes)) * phys_bw, 4),
+        "simd_mechanism": simd_mech,
+        "fast_codec_after_bytes": fast_after_bytes,
+        "fast_codec_saved_bytes": max(0, raw_bytes - fast_after_bytes),
+        "fast_codec_mechanism": fast_mech,
+        "ceiling_after_bytes": ceil_bytes,
+        "ceiling_saved_bytes": max(0, raw_bytes - ceil_bytes),
+    }
+
+
+def compute_checkpoint_ram_rollup(
+    total_ckpt_bytes: int,
+    group_results: list[tuple[EquivalenceGroup, dict[str, Any], list[str]]],
+) -> dict[str, Any]:
+    """Aggregates whole-checkpoint Before -> After RAM footprint, keeping any non-analyzed tensors at raw size."""
+    analyzed_raw = sum(g.total_bytes for g, _, _ in group_results)
+    unmatched_raw = max(0, total_ckpt_bytes - analyzed_raw)
+
+    simd_sum = unmatched_raw
+    fast_sum = unmatched_raw
+    ceil_sum = unmatched_raw
+    for grp, probes, _ in group_results:
+        est = probes.get("_footprint") or compute_group_footprint_estimates(grp, probes)
+        probes["_footprint"] = est
+        simd_sum += int(est["simd_after_bytes"])
+        fast_sum += int(est["fast_codec_after_bytes"])
+        ceil_sum += int(est["ceiling_after_bytes"])
+
+    base = max(1, total_ckpt_bytes)
+    return {
+        "before_bytes": total_ckpt_bytes,
+        "unmatched_raw_bytes": unmatched_raw,
+        "in_ram_simd_after_bytes": simd_sum,
+        "in_ram_simd_saved_bytes": max(0, total_ckpt_bytes - simd_sum),
+        "in_ram_simd_saved_pct": round(100.0 * max(0, total_ckpt_bytes - simd_sum) / base, 2),
+        "in_ram_simd_ratio": round(total_ckpt_bytes / max(1, simd_sum), 3),
+        "fast_codec_after_bytes": fast_sum,
+        "fast_codec_saved_bytes": max(0, total_ckpt_bytes - fast_sum),
+        "fast_codec_saved_pct": round(100.0 * max(0, total_ckpt_bytes - fast_sum) / base, 2),
+        "fast_codec_ratio": round(total_ckpt_bytes / max(1, fast_sum), 3),
+        "lossless_ceiling_after_bytes": ceil_sum,
+        "lossless_ceiling_saved_bytes": max(0, total_ckpt_bytes - ceil_sum),
+        "lossless_ceiling_saved_pct": round(100.0 * max(0, total_ckpt_bytes - ceil_sum) / base, 2),
+        "lossless_ceiling_ratio": round(total_ckpt_bytes / max(1, ceil_sum), 3),
+    }
+
+
+def estimate_opportunity_bytes(grp: EquivalenceGroup, probes: dict[str, Any]) -> float:
+    """Estimates lossless byte savings potential to rank groups in `wxray scan`."""
+    est = compute_group_footprint_estimates(grp, probes)
+    probes["_footprint"] = est
+    return float(max(est["simd_saved_bytes"], est["fast_codec_saved_bytes"]))

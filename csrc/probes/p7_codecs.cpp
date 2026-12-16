@@ -1,0 +1,1523 @@
+#include "probes/p7_codecs.hpp"
+#include "core/thread_pool.hpp"
+
+#include <lz4.h>
+#include <lz4hc.h>
+#include <zdict.h>
+#include <zstd.h>
+
+#ifdef __APPLE__
+#include <compression.h>
+#endif
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+
+#include <algorithm>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <tuple>
+#include <vector>
+
+// Exact exported raw Huffman (huf0) & FSE symbols in static libzstd 1.6.x
+extern "C" {
+using HUF_CElt = size_t;
+using HUF_DTable = uint32_t;
+using FSE_CTable = uint32_t;
+using FSE_DTable = uint32_t;
+
+unsigned HUF_isError(size_t code);
+size_t HUF_compressBound(size_t size);
+size_t HUF_buildCTable_wksp(
+    HUF_CElt* tree, const unsigned* count, uint32_t maxSymbolValue, uint32_t maxNbBits,
+    void* workSpace, size_t wkspSize);
+size_t HUF_writeCTable_wksp(
+    void* dst, size_t maxDstSize, const HUF_CElt* CTable, unsigned maxSymbolValue, unsigned huffLog,
+    void* workspace, size_t workspaceSize);
+size_t HUF_compress1X_usingCTable(
+    void* dst, size_t dstSize, const void* src, size_t srcSize, const HUF_CElt* CTable, int flags);
+size_t HUF_compress4X_usingCTable(
+    void* dst, size_t dstSize, const void* src, size_t srcSize, const HUF_CElt* CTable, int flags);
+size_t HUF_readDTableX2_wksp(
+    HUF_DTable* DTable, const void* src, size_t srcSize, void* workSpace, size_t wkspSize, int flags);
+size_t HUF_decompress1X_usingDTable(
+    void* dst, size_t dstSize, const void* cSrc, size_t cSrcSize, const HUF_DTable* DTable);
+size_t HUF_decompress4X_usingDTable(
+    void* dst, size_t dstSize, const void* cSrc, size_t cSrcSize, const HUF_DTable* DTable);
+
+unsigned FSE_isError(size_t code);
+size_t FSE_compressBound(size_t size);
+unsigned FSE_optimalTableLog(unsigned maxTableLog, size_t srcSize, unsigned maxSymbolValue);
+size_t FSE_normalizeCount(
+    short* normalizedCounter, unsigned tableLog, const unsigned* count, size_t total,
+    unsigned maxSymbolValue, unsigned useLowProbCount);
+size_t FSE_writeNCount(void* buffer, size_t bufferSize, const short* normalizedCounter, unsigned maxSymbolValue, unsigned tableLog);
+size_t FSE_buildCTable_wksp(
+    FSE_CTable* ct, const short* normalizedCounter, unsigned maxSymbolValue, unsigned tableLog,
+    void* workSpace, size_t wkspSize);
+size_t FSE_compress_usingCTable(void* dst, size_t dstCapacity, const void* src, size_t srcSize, const FSE_CTable* ct);
+size_t FSE_readNCount(short* normalizedCounter, unsigned* maxSymbolValuePtr, unsigned* tableLogPtr, const void* rBuffer, size_t rBuffSize);
+size_t FSE_buildDTable_wksp(
+    FSE_DTable* dt, const short* normalizedCounter, unsigned maxSymbolValue, unsigned tableLog,
+    void* workSpace, size_t wkspSize);
+size_t FSE_decompress_wksp_bmi2(
+    void* dst, size_t dstCapacity, const void* cSrc, size_t cSrcSize, unsigned maxLog,
+    void* workSpace, size_t wkspSize, int bmi2);
+}
+
+namespace wxray {
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// 1. Reversible SIMD Pre-Filters (forward + inverse)
+// ---------------------------------------------------------------------------
+
+// Branchless 8x8 bit-matrix transpose (involution: transpose(transpose(x)) == x).
+inline uint64_t transpose_bits_8x8(uint64_t x) {
+    uint64_t t = (x ^ (x >> 7)) & 0x00AA00AA00AA00AAULL;
+    x = x ^ t ^ (t << 7);
+    t = (x ^ (x >> 14)) & 0x0000CCCC0000CCCCULL;
+    x = x ^ t ^ (t << 14);
+    t = (x ^ (x >> 28)) & 0x00000000F0F0F0F0ULL;
+    x = x ^ t ^ (t << 28);
+    return x;
+}
+
+void filter_bitshuffle_fwd(const uint8_t* src, uint8_t* dst, size_t len) {
+    // 64-byte blocks -> 8 contiguous 64-bit bit-plane words
+    size_t blk64 = len & ~size_t(63);
+    for (size_t off = 0; off < blk64; off += 64) {
+        uint8_t planes[8][8];
+        for (int g = 0; g < 8; ++g) {
+            uint64_t w;
+            std::memcpy(&w, src + off + g * 8, 8);
+            uint64_t tr = transpose_bits_8x8(w);
+            for (int p = 0; p < 8; ++p) {
+                planes[p][g] = static_cast<uint8_t>((tr >> (p * 8)) & 0xFF);
+            }
+        }
+        std::memcpy(dst + off, planes, 64);
+    }
+    if (blk64 < len) {
+        std::memcpy(dst + blk64, src + blk64, len - blk64);
+    }
+}
+
+void filter_bitshuffle_inv(const uint8_t* src, uint8_t* dst, size_t len) {
+    size_t blk64 = len & ~size_t(63);
+    for (size_t off = 0; off < blk64; off += 64) {
+        uint8_t planes[8][8];
+        std::memcpy(planes, src + off, 64);
+        for (int g = 0; g < 8; ++g) {
+            uint64_t tr = 0;
+            for (int p = 0; p < 8; ++p) {
+                tr |= static_cast<uint64_t>(planes[p][g]) << (p * 8);
+            }
+            uint64_t orig = transpose_bits_8x8(tr);
+            std::memcpy(dst + off + g * 8, &orig, 8);
+        }
+    }
+    if (blk64 < len) {
+        std::memcpy(dst + blk64, src + blk64, len - blk64);
+    }
+}
+
+void filter_byte_shuffle_fwd(const uint8_t* src, uint8_t* dst, size_t len, size_t elem_bytes) {
+    size_t E = (elem_bytes >= 2) ? elem_bytes : 4;
+    size_t n_elems = len / E;
+    size_t body = n_elems * E;
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (E == 2) {
+        size_t i = 0;
+        for (; i + 16 <= n_elems; i += 16) {
+            uint8x16x2_t v = vld2q_u8(src + i * 2);
+            vst1q_u8(dst + i, v.val[0]);
+            vst1q_u8(dst + n_elems + i, v.val[1]);
+        }
+        for (; i < n_elems; ++i) {
+            dst[i] = src[2 * i];
+            dst[n_elems + i] = src[2 * i + 1];
+        }
+        if (body < len) std::memcpy(dst + body, src + body, len - body);
+        return;
+    }
+    if (E == 4) {
+        size_t i = 0;
+        for (; i + 16 <= n_elems; i += 16) {
+            uint8x16x4_t v = vld4q_u8(src + i * 4);
+            vst1q_u8(dst + 0 * n_elems + i, v.val[0]);
+            vst1q_u8(dst + 1 * n_elems + i, v.val[1]);
+            vst1q_u8(dst + 2 * n_elems + i, v.val[2]);
+            vst1q_u8(dst + 3 * n_elems + i, v.val[3]);
+        }
+        for (; i < n_elems; ++i) {
+            for (size_t k = 0; k < 4; ++k) dst[k * n_elems + i] = src[4 * i + k];
+        }
+        if (body < len) std::memcpy(dst + body, src + body, len - body);
+        return;
+    }
+#endif
+
+    for (size_t i = 0; i < n_elems; ++i) {
+        for (size_t k = 0; k < E; ++k) {
+            dst[k * n_elems + i] = src[i * E + k];
+        }
+    }
+    if (body < len) std::memcpy(dst + body, src + body, len - body);
+}
+
+void filter_byte_shuffle_inv(const uint8_t* src, uint8_t* dst, size_t len, size_t elem_bytes) {
+    size_t E = (elem_bytes >= 2) ? elem_bytes : 4;
+    size_t n_elems = len / E;
+    size_t body = n_elems * E;
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (E == 2) {
+        size_t i = 0;
+        for (; i + 16 <= n_elems; i += 16) {
+            uint8x16x2_t v;
+            v.val[0] = vld1q_u8(src + i);
+            v.val[1] = vld1q_u8(src + n_elems + i);
+            vst2q_u8(dst + i * 2, v);
+        }
+        for (; i < n_elems; ++i) {
+            dst[2 * i] = src[i];
+            dst[2 * i + 1] = src[n_elems + i];
+        }
+        if (body < len) std::memcpy(dst + body, src + body, len - body);
+        return;
+    }
+    if (E == 4) {
+        size_t i = 0;
+        for (; i + 16 <= n_elems; i += 16) {
+            uint8x16x4_t v;
+            v.val[0] = vld1q_u8(src + 0 * n_elems + i);
+            v.val[1] = vld1q_u8(src + 1 * n_elems + i);
+            v.val[2] = vld1q_u8(src + 2 * n_elems + i);
+            v.val[3] = vld1q_u8(src + 3 * n_elems + i);
+            vst4q_u8(dst + i * 4, v);
+        }
+        for (; i < n_elems; ++i) {
+            for (size_t k = 0; k < 4; ++k) dst[4 * i + k] = src[k * n_elems + i];
+        }
+        if (body < len) std::memcpy(dst + body, src + body, len - body);
+        return;
+    }
+#endif
+
+    for (size_t i = 0; i < n_elems; ++i) {
+        for (size_t k = 0; k < E; ++k) {
+            dst[i * E + k] = src[k * n_elems + i];
+        }
+    }
+    if (body < len) std::memcpy(dst + body, src + body, len - body);
+}
+
+// ZipNN-style bit-exact floating-point field split:
+// - 16-bit (BF16: [s:1][exp:8][mant:7]): extracts exact 8-bit exponent `(u16 >> 7) & 0xFF` into plane 0
+//   and packs `{sign:1, mant:7}` `((u16 >> 8) & 0x80) | (u16 & 0x7F)` into plane 1 (strips noisy sign bit from exponent!).
+// - 32-bit (FP32: [s:1][exp:8][mant:23]): extracts exact 8-bit exponent `(u32 >> 23) & 0xFF` into plane 0,
+//   `{sign:1, mant[22:16]}` into plane 1, `mant[15:8]` into plane 2, `mant[7:0]` into plane 3.
+// - 8-bit / packed 4-bit: separates upper nibbles into first N/2 bytes and lower nibbles into second N/2.
+void filter_field_split_fwd(const uint8_t* src, uint8_t* dst, size_t len, uint32_t elem_bits) {
+    if (elem_bits == 16) {
+        size_t n = len / 2;
+        uint8_t* exp_dst = dst;
+        uint8_t* sm_dst = dst + n;
+        size_t i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        uint16x8_t m7f = vdupq_n_u16(0x007F);
+        uint16x8_t m80 = vdupq_n_u16(0x0080);
+        for (; i + 8 <= n; i += 8) {
+            uint16x8_t w = vld1q_u16(reinterpret_cast<const uint16_t*>(src + 2 * i));
+            uint8x8_t exp8 = vmovn_u16(vshrq_n_u16(w, 7));
+            uint16x8_t sm16 = vorrq_u16(vandq_u16(vshrq_n_u16(w, 8), m80), vandq_u16(w, m7f));
+            uint8x8_t sm8 = vmovn_u16(sm16);
+            vst1_u8(exp_dst + i, exp8);
+            vst1_u8(sm_dst + i, sm8);
+        }
+#endif
+        for (; i < n; ++i) {
+            uint16_t w = static_cast<uint16_t>(src[2 * i]) | (static_cast<uint16_t>(src[2 * i + 1]) << 8);
+            exp_dst[i] = static_cast<uint8_t>((w >> 7) & 0xFF);
+            sm_dst[i] = static_cast<uint8_t>(((w >> 8) & 0x80) | (w & 0x7F));
+        }
+        if (n * 2 < len) dst[len - 1] = src[len - 1];
+        return;
+    }
+    if (elem_bits == 32) {
+        size_t n = len / 4;
+        uint8_t* p0 = dst;
+        uint8_t* p1 = dst + n;
+        uint8_t* p2 = dst + 2 * n;
+        uint8_t* p3 = dst + 3 * n;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t w;
+            std::memcpy(&w, src + 4 * i, 4);
+            p0[i] = static_cast<uint8_t>((w >> 23) & 0xFF);
+            p1[i] = static_cast<uint8_t>(((w >> 24) & 0x80) | ((w >> 16) & 0x7F));
+            p2[i] = static_cast<uint8_t>((w >> 8) & 0xFF);
+            p3[i] = static_cast<uint8_t>(w & 0xFF);
+        }
+        for (size_t rem = n * 4; rem < len; ++rem) dst[rem] = src[rem];
+        return;
+    }
+    size_t pairs = len / 2;
+    uint8_t* hi_dst = dst;
+    uint8_t* lo_dst = dst + pairs;
+    for (size_t i = 0; i < pairs; ++i) {
+        uint8_t b0 = src[2 * i];
+        uint8_t b1 = src[2 * i + 1];
+        hi_dst[i] = static_cast<uint8_t>((b0 >> 4) | (b1 & 0xF0));
+        lo_dst[i] = static_cast<uint8_t>((b0 & 0x0F) | ((b1 & 0x0F) << 4));
+    }
+    if (pairs * 2 < len) dst[len - 1] = src[len - 1];
+}
+
+void filter_field_split_inv(const uint8_t* src, uint8_t* dst, size_t len, uint32_t elem_bits) {
+    if (elem_bits == 16) {
+        size_t n = len / 2;
+        const uint8_t* exp_src = src;
+        const uint8_t* sm_src = src + n;
+        size_t i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        uint16x8_t m7f = vdupq_n_u16(0x007F);
+        uint16x8_t m80 = vdupq_n_u16(0x0080);
+        for (; i + 8 <= n; i += 8) {
+            uint16x8_t e16 = vmovl_u8(vld1_u8(exp_src + i));
+            uint16x8_t sm16 = vmovl_u8(vld1_u8(sm_src + i));
+            uint16x8_t sign_bit = vshlq_n_u16(vandq_u16(sm16, m80), 8);
+            uint16x8_t exp_bits = vshlq_n_u16(e16, 7);
+            uint16x8_t mant_bits = vandq_u16(sm16, m7f);
+            uint16x8_t w = vorrq_u16(vorrq_u16(sign_bit, exp_bits), mant_bits);
+            vst1q_u16(reinterpret_cast<uint16_t*>(dst + 2 * i), w);
+        }
+#endif
+        for (; i < n; ++i) {
+            uint16_t e = exp_src[i];
+            uint16_t sm = sm_src[i];
+            uint16_t w = static_cast<uint16_t>(((sm & 0x80) << 8) | (e << 7) | (sm & 0x7F));
+            dst[2 * i] = static_cast<uint8_t>(w & 0xFF);
+            dst[2 * i + 1] = static_cast<uint8_t>(w >> 8);
+        }
+        if (n * 2 < len) dst[len - 1] = src[len - 1];
+        return;
+    }
+    if (elem_bits == 32) {
+        size_t n = len / 4;
+        const uint8_t* p0 = src;
+        const uint8_t* p1 = src + n;
+        const uint8_t* p2 = src + 2 * n;
+        const uint8_t* p3 = src + 3 * n;
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t w = ((static_cast<uint32_t>(p1[i]) & 0x80U) << 24) |
+                         (static_cast<uint32_t>(p0[i]) << 23) |
+                         ((static_cast<uint32_t>(p1[i]) & 0x7FU) << 16) |
+                         (static_cast<uint32_t>(p2[i]) << 8) |
+                         static_cast<uint32_t>(p3[i]);
+            std::memcpy(dst + 4 * i, &w, 4);
+        }
+        for (size_t rem = n * 4; rem < len; ++rem) dst[rem] = src[rem];
+        return;
+    }
+    size_t pairs = len / 2;
+    const uint8_t* hi_src = src;
+    const uint8_t* lo_src = src + pairs;
+    for (size_t i = 0; i < pairs; ++i) {
+        uint8_t hi = hi_src[i];
+        uint8_t lo = lo_src[i];
+        dst[2 * i] = static_cast<uint8_t>(((hi & 0x0F) << 4) | (lo & 0x0F));
+        dst[2 * i + 1] = static_cast<uint8_t>((hi & 0xF0) | (lo >> 4));
+    }
+    if (pairs * 2 < len) dst[len - 1] = src[len - 1];
+}
+
+void filter_col_xor_fwd(const uint8_t* src, uint8_t* dst, size_t len, size_t stride) {
+    stride = std::clamp<size_t>(stride, 1, len);
+    std::memcpy(dst, src, stride);
+    for (size_t off = stride; off < len; ++off) {
+        dst[off] = src[off] ^ src[off - stride];
+    }
+}
+
+void filter_col_xor_inv(const uint8_t* src, uint8_t* dst, size_t len, size_t stride) {
+    stride = std::clamp<size_t>(stride, 1, len);
+    std::memcpy(dst, src, stride);
+    size_t off = stride;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (stride >= 16) {
+        for (; off + 16 <= len; off += 16) {
+            uint8x16_t a = vld1q_u8(src + off);
+            uint8x16_t b = vld1q_u8(dst + off - stride);
+            vst1q_u8(dst + off, veorq_u8(a, b));
+        }
+    }
+#endif
+    for (; off < len; ++off) {
+        dst[off] = src[off] ^ dst[off - stride];
+    }
+}
+
+void filter_col_delta_fwd(const uint8_t* src, uint8_t* dst, size_t len, size_t stride) {
+    stride = std::clamp<size_t>(stride, 1, len);
+    std::memcpy(dst, src, stride);
+    for (size_t off = stride; off < len; ++off) {
+        dst[off] = static_cast<uint8_t>(src[off] - src[off - stride]);
+    }
+}
+
+void filter_col_delta_inv(const uint8_t* src, uint8_t* dst, size_t len, size_t stride) {
+    stride = std::clamp<size_t>(stride, 1, len);
+    std::memcpy(dst, src, stride);
+    size_t off = stride;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (stride >= 16) {
+        for (; off + 16 <= len; off += 16) {
+            uint8x16_t a = vld1q_u8(src + off);
+            uint8x16_t b = vld1q_u8(dst + off - stride);
+            vst1q_u8(dst + off, vaddq_u8(a, b));
+        }
+    }
+#endif
+    for (; off < len; ++off) {
+        dst[off] = static_cast<uint8_t>(src[off] + dst[off - stride]);
+    }
+}
+
+void apply_prefilter(
+    const std::string& fname,
+    const uint8_t* src,
+    uint8_t* dst,
+    size_t len,
+    size_t stride,
+    uint32_t elem_bits) {
+    if (fname == "raw" || len == 0) {
+        if (len > 0) std::memcpy(dst, src, len);
+    } else if (fname == "bitshuffle") {
+        filter_bitshuffle_fwd(src, dst, len);
+    } else if (fname == "byte_shuffle") {
+        filter_byte_shuffle_fwd(src, dst, len, std::max<uint32_t>(1, elem_bits / 8));
+    } else if (fname == "field_split") {
+        filter_field_split_fwd(src, dst, len, elem_bits);
+    } else if (fname == "col_xor") {
+        filter_col_xor_fwd(src, dst, len, stride);
+    } else if (fname == "col_delta") {
+        filter_col_delta_fwd(src, dst, len, stride);
+    } else {
+        throw std::invalid_argument("Unknown pre-filter: " + fname);
+    }
+}
+
+void invert_prefilter(
+    const std::string& fname,
+    const uint8_t* src,
+    uint8_t* dst,
+    size_t len,
+    size_t stride,
+    uint32_t elem_bits) {
+    if (fname == "raw" || len == 0) {
+        if (len > 0) std::memcpy(dst, src, len);
+    } else if (fname == "bitshuffle") {
+        filter_bitshuffle_inv(src, dst, len);
+    } else if (fname == "byte_shuffle") {
+        filter_byte_shuffle_inv(src, dst, len, std::max<uint32_t>(1, elem_bits / 8));
+    } else if (fname == "field_split") {
+        filter_field_split_inv(src, dst, len, elem_bits);
+    } else if (fname == "col_xor") {
+        filter_col_xor_inv(src, dst, len, stride);
+    } else if (fname == "col_delta") {
+        filter_col_delta_inv(src, dst, len, stride);
+    } else {
+        throw std::invalid_argument("Unknown pre-filter: " + fname);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Clean-Room BSD/MIT ARM64 NEON Patched Frame-of-Reference (p4_neon)
+// ---------------------------------------------------------------------------
+// Encodes 128-byte sub-blocks:
+// Header: [uint8 base_min] [uint8 meta: bits(0..8) in low 4b | num_exc(0..7) in high 4b]
+// Body:   [128 * bits / 8 packed bytes] + [num_exc * (uint8 lane_idx, uint8 raw_val)]
+// Trailing < 128 bytes stored raw with tag 0xFF.
+
+void p4_neon_pack_128(const uint8_t* vals, uint8_t base, uint32_t bits, uint8_t* out) {
+    if (bits == 0) return;
+    if (bits == 8) {
+        for (size_t i = 0; i < 128; ++i) out[i] = static_cast<uint8_t>(vals[i] - base);
+        return;
+    }
+    uint32_t mask = (1U << bits) - 1U;
+    std::memset(out, 0, 16 * bits);
+    size_t bit_pos = 0;
+    for (size_t i = 0; i < 128; ++i) {
+        uint32_t v = static_cast<uint32_t>(static_cast<uint8_t>(vals[i] - base)) & mask;
+        size_t byte_idx = bit_pos >> 3;
+        uint32_t shift = static_cast<uint32_t>(bit_pos & 7);
+        uint16_t cur = static_cast<uint16_t>(out[byte_idx]) | (static_cast<uint16_t>(v) << shift);
+        out[byte_idx] = static_cast<uint8_t>(cur & 0xFF);
+        if (shift + bits > 8) {
+            out[byte_idx + 1] |= static_cast<uint8_t>(cur >> 8);
+        }
+        bit_pos += bits;
+    }
+}
+
+void p4_neon_unpack_128(const uint8_t* in, uint8_t base, uint32_t bits, uint8_t* dst) {
+    if (bits == 0) {
+        std::memset(dst, base, 128);
+        return;
+    }
+    if (bits == 8) {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        uint8x16_t vb = vdupq_n_u8(base);
+        for (size_t off = 0; off < 128; off += 16) {
+            vst1q_u8(dst + off, vaddq_u8(vld1q_u8(in + off), vb));
+        }
+#else
+        for (size_t i = 0; i < 128; ++i) dst[i] = static_cast<uint8_t>(in[i] + base);
+#endif
+        return;
+    }
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (bits == 1) {
+        uint8x16_t vb = vdupq_n_u8(base);
+        for (size_t blk = 0; blk < 16; ++blk) {
+            uint8_t byte_v = in[blk];
+            for (int bit = 0; bit < 8; ++bit) {
+                dst[blk * 8 + bit] = static_cast<uint8_t>(base + ((byte_v >> bit) & 1U));
+            }
+        }
+        (void)vb;
+        return;
+    }
+    if (bits == 2) {
+        uint8x16_t vb = vdupq_n_u8(base);
+        uint8x16_t m2 = vdupq_n_u8(0x03);
+        for (size_t g = 0; g < 2; ++g) {
+            uint8x16_t p = vld1q_u8(in + g * 16);
+            uint8x16_t c0 = vaddq_u8(vandq_u8(p, m2), vb);
+            uint8x16_t c1 = vaddq_u8(vandq_u8(vshrq_n_u8(p, 2), m2), vb);
+            uint8x16_t c2 = vaddq_u8(vandq_u8(vshrq_n_u8(p, 4), m2), vb);
+            uint8x16_t c3 = vaddq_u8(vshrq_n_u8(p, 6), vb);
+            uint8x16x4_t ilv = {{c0, c1, c2, c3}};
+            vst4q_u8(dst + g * 64, ilv);
+        }
+        return;
+    }
+    if (bits == 4) {
+        uint8x16_t vb = vdupq_n_u8(base);
+        uint8x16_t m4 = vdupq_n_u8(0x0F);
+        for (size_t g = 0; g < 4; ++g) {
+            uint8x16_t p = vld1q_u8(in + g * 16);
+            uint8x16x2_t ilv;
+            ilv.val[0] = vaddq_u8(vandq_u8(p, m4), vb);
+            ilv.val[1] = vaddq_u8(vshrq_n_u8(p, 4), vb);
+            vst2q_u8(dst + g * 32, ilv);
+        }
+        return;
+    }
+#endif
+
+    uint32_t mask = (1U << bits) - 1U;
+    size_t bit_pos = 0;
+    for (size_t i = 0; i < 128; ++i) {
+        size_t byte_idx = bit_pos >> 3;
+        uint32_t shift = static_cast<uint32_t>(bit_pos & 7);
+        uint16_t word = static_cast<uint16_t>(in[byte_idx]);
+        if (shift + bits > 8) {
+            word |= static_cast<uint16_t>(in[byte_idx + 1]) << 8;
+        }
+        dst[i] = static_cast<uint8_t>(base + ((word >> shift) & mask));
+        bit_pos += bits;
+    }
+}
+
+std::vector<uint8_t> p4_neon_compress(const uint8_t* src, size_t len) {
+    std::vector<uint8_t> out;
+    out.reserve(len + 32);
+    size_t off = 0;
+    while (off + 128 <= len) {
+        const uint8_t* blk = src + off;
+        uint8_t sorted[128];
+        std::memcpy(sorted, blk, 128);
+        std::sort(sorted, sorted + 128);
+
+        // Evaluate 0..6 outlier exceptions (testing low/high split) to minimize encoded bytes
+        size_t best_bytes = 2 + 128;
+        uint8_t best_base = sorted[0];
+        uint32_t best_bits = 8;
+        for (size_t m = 0; m <= 6; ++m) {
+            for (size_t lo = 0; lo <= m; ++lo) {
+                size_t hi = m - lo;
+                uint8_t bmin = sorted[lo];
+                uint8_t bmax = sorted[127 - hi];
+                uint32_t span = static_cast<uint32_t>(bmax - bmin);
+                uint32_t bits = (span == 0) ? 0 : (32U - static_cast<uint32_t>(std::countl_zero(span)));
+                // Count exact elements outside [bmin, bmin + ((1<<bits)-1)]
+                uint32_t cap = (bits == 8) ? 255U : ((1U << bits) - 1U);
+                size_t exc = 0;
+                for (size_t i = 0; i < 128; ++i) {
+                    if (blk[i] < bmin || static_cast<uint32_t>(blk[i] - bmin) > cap) exc++;
+                }
+                if (exc > 15) continue;
+                size_t cost = 2 + 16 * bits + 2 * exc;
+                if (cost < best_bytes) {
+                    best_bytes = cost;
+                    best_base = bmin;
+                    best_bits = bits;
+                }
+            }
+        }
+
+        uint32_t cap = (best_bits == 8) ? 255U : ((1U << best_bits) - 1U);
+        uint8_t clamped[128];
+        uint8_t exc_idx[16];
+        uint8_t exc_val[16];
+        size_t n_exc = 0;
+        for (size_t i = 0; i < 128; ++i) {
+            if (blk[i] < best_base || static_cast<uint32_t>(blk[i] - best_base) > cap) {
+                clamped[i] = best_base;
+                exc_idx[n_exc] = static_cast<uint8_t>(i);
+                exc_val[n_exc] = blk[i];
+                n_exc++;
+            } else {
+                clamped[i] = blk[i];
+            }
+        }
+
+        size_t pos = out.size();
+        out.resize(pos + 2 + 16 * best_bits + 2 * n_exc);
+        out[pos] = best_base;
+        out[pos + 1] = static_cast<uint8_t>((best_bits & 0x0F) | ((n_exc & 0x0F) << 4));
+        p4_neon_pack_128(clamped, best_base, best_bits, out.data() + pos + 2);
+        uint8_t* ep = out.data() + pos + 2 + 16 * best_bits;
+        for (size_t e = 0; e < n_exc; ++e) {
+            ep[2 * e] = exc_idx[e];
+            ep[2 * e + 1] = exc_val[e];
+        }
+        off += 128;
+    }
+    if (off < len) {
+        size_t rem = len - off;
+        size_t pos = out.size();
+        out.resize(pos + 2 + rem);
+        out[pos] = 0xFF;
+        out[pos + 1] = static_cast<uint8_t>(rem);
+        std::memcpy(out.data() + pos + 2, src + off, rem);
+    }
+    return out;
+}
+
+void p4_neon_decompress(const uint8_t* csrc, size_t clen, uint8_t* dst, size_t dlen) {
+    size_t in_pos = 0;
+    size_t out_pos = 0;
+    while (out_pos + 128 <= dlen && in_pos + 2 <= clen) {
+        uint8_t base = csrc[in_pos];
+        uint8_t meta = csrc[in_pos + 1];
+        uint32_t bits = meta & 0x0F;
+        size_t n_exc = (meta >> 4) & 0x0F;
+        in_pos += 2;
+        p4_neon_unpack_128(csrc + in_pos, base, bits, dst + out_pos);
+        in_pos += 16 * bits;
+        for (size_t e = 0; e < n_exc; ++e) {
+            uint8_t lane = csrc[in_pos + 2 * e];
+            uint8_t val = csrc[in_pos + 2 * e + 1];
+            dst[out_pos + lane] = val;
+        }
+        in_pos += 2 * n_exc;
+        out_pos += 128;
+    }
+    if (out_pos < dlen && in_pos + 2 <= clen) {
+        size_t rem = csrc[in_pos + 1];
+        std::memcpy(dst + out_pos, csrc + in_pos + 2, std::min(rem, dlen - out_pos));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Raw 4-Stream Huffman (huf0) & FSE Codec Wrappers
+// ---------------------------------------------------------------------------
+
+struct SharedHufTable {
+    std::vector<HUF_CElt> ctable;
+    std::vector<HUF_DTable> dtable;
+    std::vector<uint8_t> serialized_header;
+    bool valid = false;
+
+    void build_from_samples(const std::vector<std::vector<uint8_t>>& chunks) {
+        unsigned counts[256] = {0};
+        size_t total = 0;
+        for (const auto& ch : chunks) {
+            for (uint8_t b : ch) counts[b]++;
+            total += ch.size();
+        }
+        if (total == 0) return;
+        // Add 1 pseudocount to every symbol so unseen outlier bytes in held-out chunks remain encodable!
+        for (size_t s = 0; s < 256; ++s) counts[s] += 1;
+
+        ctable.assign(512, 0);
+        std::vector<uint8_t> wksp(16384, 0);
+        size_t hlog = HUF_buildCTable_wksp(ctable.data(), counts, 255, 11, wksp.data(), wksp.size());
+        if (HUF_isError(hlog) || hlog == 0) return;
+
+        serialized_header.assign(512, 0);
+        size_t hbytes = HUF_writeCTable_wksp(
+            serialized_header.data(), serialized_header.size(), ctable.data(), 255,
+            static_cast<unsigned>(hlog), wksp.data(), wksp.size());
+        if (HUF_isError(hbytes) || hbytes == 0) return;
+        serialized_header.resize(hbytes);
+
+        // Initialize X2 DTable with maxTableLog = 12, tableType = 1 (byte 0 = 12, byte 1 = 1)
+        dtable.assign(65537, 0);
+        dtable[0] = 12U | (1U << 8);
+        size_t rres = HUF_readDTableX2_wksp(
+            dtable.data(), serialized_header.data(), serialized_header.size(), wksp.data(), wksp.size(), 0);
+        if (HUF_isError(rres)) return;
+        valid = true;
+    }
+};
+
+std::vector<uint8_t> huf0_encode_raw_plane(const uint8_t* src, size_t len, const SharedHufTable* shared_tbl) {
+    if (len == 0) return {};
+    // Packet framing:
+    // [uint8 mode]: 0 = raw passthrough, 1 = shared-1X, 2 = shared-4X, 3 = local-1X, 4 = local-4X, 5 = RLE-1
+    if (shared_tbl && shared_tbl->valid) {
+        size_t bound = HUF_compressBound(len) + 16;
+        std::vector<uint8_t> dst(1 + bound);
+        bool use_4x = (len >= 256);
+        size_t csz = use_4x
+                         ? HUF_compress4X_usingCTable(dst.data() + 1, bound, src, len, shared_tbl->ctable.data(), 0)
+                         : HUF_compress1X_usingCTable(dst.data() + 1, bound, src, len, shared_tbl->ctable.data(), 0);
+        if (!HUF_isError(csz) && csz > 1 && (1 + csz < len)) {
+            dst[0] = use_4x ? 2 : 1;
+            dst.resize(1 + csz);
+            return dst;
+        }
+    } else {
+        unsigned counts[256] = {0};
+        unsigned max_sym = 0;
+        unsigned distinct = 0;
+        for (size_t i = 0; i < len; ++i) {
+            if (counts[src[i]] == 0) distinct++;
+            counts[src[i]]++;
+            if (src[i] > max_sym) max_sym = src[i];
+        }
+        if (distinct >= 2 && distinct < 4) {
+            // Zstd HUF X2 decoder requires tableLog >= 2 (>= 3..4 active symbols); pad unused bins with 1 pseudocount
+            for (unsigned s = 0; s < 256 && distinct < 4; ++s) {
+                if (counts[s] == 0) {
+                    counts[s] = 1;
+                    distinct++;
+                    if (s > max_sym) max_sym = s;
+                }
+            }
+        }
+        if (distinct >= 4) {
+            std::vector<HUF_CElt> ct(512, 0);
+            std::vector<uint8_t> wksp(16384, 0);
+            size_t hlog = HUF_buildCTable_wksp(ct.data(), counts, max_sym, 11, wksp.data(), wksp.size());
+            if (!HUF_isError(hlog) && hlog >= 2) {
+                uint8_t hdr[256];
+                size_t hsz = HUF_writeCTable_wksp(hdr, sizeof(hdr), ct.data(), max_sym, static_cast<unsigned>(hlog),
+                                                  wksp.data(), wksp.size());
+                if (!HUF_isError(hsz) && hsz > 0 && hsz < 255) {
+                    size_t bound = HUF_compressBound(len) + 16;
+                    std::vector<uint8_t> dst(2 + hsz + bound);
+                    bool use_4x = (len >= 256);
+                    size_t csz = use_4x
+                                     ? HUF_compress4X_usingCTable(dst.data() + 2 + hsz, bound, src, len, ct.data(), 0)
+                                     : HUF_compress1X_usingCTable(dst.data() + 2 + hsz, bound, src, len, ct.data(), 0);
+                    if (!HUF_isError(csz) && csz > 1 && (2 + hsz + csz < len)) {
+                        dst[0] = use_4x ? 4 : 3;
+                        dst[1] = static_cast<uint8_t>(hsz);
+                        std::memcpy(dst.data() + 2, hdr, hsz);
+                        dst.resize(2 + hsz + csz);
+                        return dst;
+                    }
+                }
+            }
+        }
+    }
+
+    bool all_same = true;
+    for (size_t i = 1; i < len; ++i) {
+        if (src[i] != src[0]) {
+            all_same = false;
+            break;
+        }
+    }
+    if (all_same) {
+        return {5, src[0]};
+    }
+    std::vector<uint8_t> raw_pkt(1 + len);
+    raw_pkt[0] = 0;
+    std::memcpy(raw_pkt.data() + 1, src, len);
+    return raw_pkt;
+}
+
+std::vector<uint8_t> huf0_encode_chunk(const uint8_t* src, size_t len, const SharedHufTable* shared_tbl) {
+    std::vector<uint8_t> whole = huf0_encode_raw_plane(src, len, shared_tbl);
+    // ZipNN dual-plane split check: when field_split/byte_shuffle places low-entropy BF16 exponents in
+    // [0..len/2) and uniform random sign+mantissa in [len/2..len), encoding the two halves independently
+    // prevents the uniform mantissa histogram from polluting the exponent Huffman table AND skips Huffman
+    // decode on the incompressible mantissa half!
+    if (len >= 512 && (len % 2 == 0) && shared_tbl == nullptr) {
+        size_t half = len / 2;
+        std::vector<uint8_t> c_lo = huf0_encode_raw_plane(src, half, nullptr);
+        std::vector<uint8_t> c_hi = huf0_encode_raw_plane(src + half, half, nullptr);
+        size_t split_total = 5 + c_lo.size() + c_hi.size();
+        if (split_total + 16 < whole.size()) {
+            std::vector<uint8_t> pkt(split_total);
+            pkt[0] = 6;
+            uint32_t lo_sz = static_cast<uint32_t>(c_lo.size());
+            std::memcpy(pkt.data() + 1, &lo_sz, 4);
+            std::memcpy(pkt.data() + 5, c_lo.data(), c_lo.size());
+            std::memcpy(pkt.data() + 5 + c_lo.size(), c_hi.data(), c_hi.size());
+            return pkt;
+        }
+    }
+    return whole;
+}
+
+void huf0_decode_chunk(
+    const uint8_t* csrc,
+    size_t clen,
+    uint8_t* dst,
+    size_t dlen,
+    const SharedHufTable* shared_tbl,
+    uint8_t* wksp_4k,
+    HUF_DTable* local_dtable) {
+    if (dlen == 0 || clen == 0) return;
+    uint8_t mode = csrc[0];
+    if (mode == 6) {
+        size_t half = dlen / 2;
+        uint32_t lo_sz = 0;
+        std::memcpy(&lo_sz, csrc + 1, 4);
+        huf0_decode_chunk(csrc + 5, lo_sz, dst, half, nullptr, wksp_4k, local_dtable);
+        huf0_decode_chunk(csrc + 5 + lo_sz, clen - 5 - lo_sz, dst + half, dlen - half, nullptr, wksp_4k, local_dtable);
+        return;
+    }
+    if (mode == 0) {
+        std::memcpy(dst, csrc + 1, dlen);
+        return;
+    }
+    if (mode == 5) {
+        std::memset(dst, csrc[1], dlen);
+        return;
+    }
+    if (mode == 1 || mode == 2) {
+        if (mode == 2) {
+            HUF_decompress4X_usingDTable(dst, dlen, csrc + 1, clen - 1, shared_tbl->dtable.data());
+        } else {
+            HUF_decompress1X_usingDTable(dst, dlen, csrc + 1, clen - 1, shared_tbl->dtable.data());
+        }
+        return;
+    }
+    uint8_t hsz = csrc[1];
+    local_dtable[0] = 12U | (1U << 8);
+    HUF_readDTableX2_wksp(local_dtable, csrc + 2, hsz, wksp_4k, 4096, 0);
+    const uint8_t* payload = csrc + 2 + hsz;
+    size_t plen = clen - 2 - hsz;
+    if (mode == 4) {
+        HUF_decompress4X_usingDTable(dst, dlen, payload, plen, local_dtable);
+    } else {
+        HUF_decompress1X_usingDTable(dst, dlen, payload, plen, local_dtable);
+    }
+}
+
+std::vector<uint8_t> fse_encode_chunk(const uint8_t* src, size_t len) {
+    if (len == 0) return {};
+    unsigned counts[256] = {0};
+    unsigned max_sym = 0;
+    for (size_t i = 0; i < len; ++i) {
+        counts[src[i]]++;
+        if (src[i] > max_sym) max_sym = src[i];
+    }
+    if (counts[src[0]] == len) {
+        return {2, src[0]};
+    }
+    unsigned tlog = FSE_optimalTableLog(11, len, max_sym);
+    short norm[256] = {0};
+    if (FSE_isError(FSE_normalizeCount(norm, tlog, counts, len, max_sym, 1))) {
+        std::vector<uint8_t> raw(1 + len);
+        raw[0] = 0;
+        std::memcpy(raw.data() + 1, src, len);
+        return raw;
+    }
+    uint8_t hdr[512];
+    size_t hsz = FSE_writeNCount(hdr, sizeof(hdr), norm, max_sym, tlog);
+    std::vector<FSE_CTable> ct(4096, 0);
+    std::vector<uint8_t> wksp(16384, 0);
+    if (FSE_isError(hsz) || FSE_isError(FSE_buildCTable_wksp(ct.data(), norm, max_sym, tlog, wksp.data(), wksp.size()))) {
+        std::vector<uint8_t> raw(1 + len);
+        raw[0] = 0;
+        std::memcpy(raw.data() + 1, src, len);
+        return raw;
+    }
+    size_t bound = FSE_compressBound(len) + 16;
+    std::vector<uint8_t> dst(3 + hsz + bound);
+    size_t csz = FSE_compress_usingCTable(dst.data() + 3 + hsz, bound, src, len, ct.data());
+    if (FSE_isError(csz) || csz <= 1 || (3 + hsz + csz >= len)) {
+        std::vector<uint8_t> raw(1 + len);
+        raw[0] = 0;
+        std::memcpy(raw.data() + 1, src, len);
+        return raw;
+    }
+    dst[0] = 1;
+    uint16_t h16 = static_cast<uint16_t>(hsz);
+    std::memcpy(dst.data() + 1, &h16, 2);
+    std::memcpy(dst.data() + 3, hdr, hsz);
+    dst.resize(3 + hsz + csz);
+    return dst;
+}
+
+void fse_decode_chunk(const uint8_t* csrc, size_t clen, uint8_t* dst, size_t dlen, uint8_t* wksp_16k) {
+    if (dlen == 0 || clen == 0) return;
+    if (csrc[0] == 0) {
+        std::memcpy(dst, csrc + 1, dlen);
+        return;
+    }
+    if (csrc[0] == 2) {
+        std::memset(dst, csrc[1], dlen);
+        return;
+    }
+    uint16_t hsz = 0;
+    std::memcpy(&hsz, csrc + 1, 2);
+    FSE_decompress_wksp_bmi2(dst, dlen, csrc + 3, clen - 3, 12, wksp_16k, 16384, 0);
+    (void)hsz;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Unified Codec Context (handles ZDICT, prefix buffers, and shared HUF)
+// ---------------------------------------------------------------------------
+
+struct PreparedCodecContext {
+    std::string codec;
+    std::string dict_mode;
+    int zstd_level = 3;
+    bool zstd_long27 = false;
+
+    std::vector<uint8_t> raw_dict_buf;  // trained ZDICT or consensus prefix buffer
+    ZSTD_CDict* cdict = nullptr;
+    ZSTD_DDict* ddict = nullptr;
+    SharedHufTable shared_huf;
+
+    ~PreparedCodecContext() {
+        if (cdict) ZSTD_freeCDict(cdict);
+        if (ddict) ZSTD_freeDDict(ddict);
+    }
+
+    size_t shared_bytes_overhead() const {
+        if (dict_mode == "layer_zdict") return raw_dict_buf.size();
+        if (dict_mode == "consensus_prefix") return raw_dict_buf.size();
+        if (dict_mode == "layer_shared_table") return shared_huf.serialized_header.size();
+        return 0;
+    }
+};
+
+std::vector<uint8_t> compress_one_chunk(
+    const uint8_t* src,
+    size_t len,
+    const PreparedCodecContext& ctx) {
+    const std::string& c = ctx.codec;
+    if (c == "lz4" || c == "lz4_hc") {
+        int bound = LZ4_compressBound(static_cast<int>(len));
+        std::vector<uint8_t> out(1 + bound);
+        int csz = 0;
+        if (ctx.dict_mode == "consensus_prefix" && !ctx.raw_dict_buf.empty()) {
+            size_t dict_len = std::min<size_t>(ctx.raw_dict_buf.size(), 65536);
+            const char* dict_ptr =
+                reinterpret_cast<const char*>(ctx.raw_dict_buf.data() + ctx.raw_dict_buf.size() - dict_len);
+            if (c == "lz4_hc") {
+                LZ4_streamHC_t* st = LZ4_createStreamHC();
+                LZ4_resetStreamHC_fast(st, 9);
+                LZ4_loadDictHC(st, dict_ptr, static_cast<int>(dict_len));
+                csz = LZ4_compress_HC_continue(st, reinterpret_cast<const char*>(src),
+                                               reinterpret_cast<char*>(out.data() + 1),
+                                               static_cast<int>(len), bound);
+                LZ4_freeStreamHC(st);
+            } else {
+                LZ4_stream_t* st = LZ4_createStream();
+                LZ4_loadDict(st, dict_ptr, static_cast<int>(dict_len));
+                csz = LZ4_compress_fast_continue(st, reinterpret_cast<const char*>(src),
+                                                 reinterpret_cast<char*>(out.data() + 1),
+                                                 static_cast<int>(len), bound, 1);
+                LZ4_freeStream(st);
+            }
+        } else {
+            if (c == "lz4_hc") {
+                csz = LZ4_compress_HC(reinterpret_cast<const char*>(src), reinterpret_cast<char*>(out.data() + 1),
+                                      static_cast<int>(len), bound, 9);
+            } else {
+                csz = LZ4_compress_default(reinterpret_cast<const char*>(src), reinterpret_cast<char*>(out.data() + 1),
+                                           static_cast<int>(len), bound);
+            }
+        }
+        if (csz <= 0 || static_cast<size_t>(1 + csz) >= len) {
+            std::vector<uint8_t> raw(1 + len);
+            raw[0] = 0;
+            std::memcpy(raw.data() + 1, src, len);
+            return raw;
+        }
+        out[0] = 1;
+        out.resize(1 + static_cast<size_t>(csz));
+        return out;
+    }
+
+#ifdef __APPLE__
+    if (c == "lzbitmap" || c == "lzfse") {
+        compression_algorithm algo = (c == "lzbitmap") ? COMPRESSION_LZBITMAP : COMPRESSION_LZFSE;
+        std::vector<uint8_t> out(1 + len + 4096);
+        size_t csz = compression_encode_buffer(out.data() + 1, out.size() - 1, src, len, nullptr, algo);
+        if (csz == 0 || (1 + csz) >= len) {
+            std::vector<uint8_t> raw(1 + len);
+            raw[0] = 0;
+            std::memcpy(raw.data() + 1, src, len);
+            return raw;
+        }
+        out[0] = 1;
+        out.resize(1 + csz);
+        return out;
+    }
+#endif
+
+    if (c == "huf0") {
+        const SharedHufTable* st = (ctx.dict_mode == "layer_shared_table" && ctx.shared_huf.valid) ? &ctx.shared_huf : nullptr;
+        return huf0_encode_chunk(src, len, st);
+    }
+
+    if (c == "fse") {
+        return fse_encode_chunk(src, len);
+    }
+
+    if (c == "turbopfor" || c == "p4_neon") {
+        return p4_neon_compress(src, len);
+    }
+
+    // Zstandard variants (zstd1, zstd3, zstd12, zstd19, zstd_long27)
+    size_t bound = ZSTD_compressBound(len);
+    std::vector<uint8_t> out(bound);
+    ZSTD_CCtx* cctx = ZSTD_createCCtx();
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, ctx.zstd_level);
+    if (ctx.zstd_long27) {
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_enableLongDistanceMatching, 1);
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, 27);
+    }
+    size_t csz = 0;
+    if (ctx.cdict) {
+        csz = ZSTD_compress_usingCDict(cctx, out.data(), out.size(), src, len, ctx.cdict);
+    } else if (ctx.dict_mode == "consensus_prefix" && !ctx.raw_dict_buf.empty()) {
+        ZSTD_CCtx_refPrefix(cctx, ctx.raw_dict_buf.data(), ctx.raw_dict_buf.size());
+        csz = ZSTD_compress2(cctx, out.data(), out.size(), src, len);
+    } else {
+        csz = ZSTD_compress2(cctx, out.data(), out.size(), src, len);
+    }
+    ZSTD_freeCCtx(cctx);
+    if (ZSTD_isError(csz)) {
+        throw std::runtime_error(std::string("ZSTD compress error: ") + ZSTD_getErrorName(csz));
+    }
+    out.resize(csz);
+    return out;
+}
+
+struct ThreadDecodeScratch {
+    ZSTD_DCtx* zstd_dctx = nullptr;
+    std::vector<uint8_t> filter_buf;
+    std::vector<uint8_t> wksp_16k;
+    std::vector<HUF_DTable> local_huf_dtable;
+
+    ThreadDecodeScratch() : wksp_16k(16384, 0), local_huf_dtable(65537, 0) {
+        zstd_dctx = ZSTD_createDCtx();
+    }
+    ~ThreadDecodeScratch() {
+        if (zstd_dctx) ZSTD_freeDCtx(zstd_dctx);
+    }
+    ThreadDecodeScratch(const ThreadDecodeScratch&) = delete;
+    ThreadDecodeScratch& operator=(const ThreadDecodeScratch&) = delete;
+    ThreadDecodeScratch(ThreadDecodeScratch&& o) noexcept
+        : zstd_dctx(o.zstd_dctx),
+          filter_buf(std::move(o.filter_buf)),
+          wksp_16k(std::move(o.wksp_16k)),
+          local_huf_dtable(std::move(o.local_huf_dtable)) {
+        o.zstd_dctx = nullptr;
+    }
+};
+
+void decompress_and_unfilter_one(
+    const uint8_t* csrc,
+    size_t clen,
+    uint8_t* final_dst,
+    size_t raw_len,
+    size_t stride,
+    uint32_t elem_bits,
+    const std::string& filter_name,
+    const PreparedCodecContext& ctx,
+    ThreadDecodeScratch& scratch) {
+    bool needs_unfilter = (filter_name != "raw");
+    if (needs_unfilter && scratch.filter_buf.size() < raw_len) {
+        scratch.filter_buf.resize(raw_len);
+    }
+    uint8_t* codec_dst = needs_unfilter ? scratch.filter_buf.data() : final_dst;
+
+    const std::string& c = ctx.codec;
+    if (c == "lz4" || c == "lz4_hc") {
+        if (csrc[0] == 0) {
+            std::memcpy(codec_dst, csrc + 1, raw_len);
+        } else if (ctx.dict_mode == "consensus_prefix" && !ctx.raw_dict_buf.empty()) {
+            size_t dict_len = std::min<size_t>(ctx.raw_dict_buf.size(), 65536);
+            const char* dict_ptr =
+                reinterpret_cast<const char*>(ctx.raw_dict_buf.data() + ctx.raw_dict_buf.size() - dict_len);
+            LZ4_decompress_safe_usingDict(
+                reinterpret_cast<const char*>(csrc + 1), reinterpret_cast<char*>(codec_dst),
+                static_cast<int>(clen - 1), static_cast<int>(raw_len), dict_ptr, static_cast<int>(dict_len));
+        } else {
+            LZ4_decompress_safe(
+                reinterpret_cast<const char*>(csrc + 1), reinterpret_cast<char*>(codec_dst),
+                static_cast<int>(clen - 1), static_cast<int>(raw_len));
+        }
+    }
+#ifdef __APPLE__
+    else if (c == "lzbitmap" || c == "lzfse") {
+        if (csrc[0] == 0) {
+            std::memcpy(codec_dst, csrc + 1, raw_len);
+        } else {
+            compression_algorithm algo = (c == "lzbitmap") ? COMPRESSION_LZBITMAP : COMPRESSION_LZFSE;
+            compression_decode_buffer(codec_dst, raw_len, csrc + 1, clen - 1, nullptr, algo);
+        }
+    }
+#endif
+    else if (c == "huf0") {
+        const SharedHufTable* st = (ctx.dict_mode == "layer_shared_table" && ctx.shared_huf.valid) ? &ctx.shared_huf : nullptr;
+        huf0_decode_chunk(csrc, clen, codec_dst, raw_len, st, scratch.wksp_16k.data(), scratch.local_huf_dtable.data());
+    } else if (c == "fse") {
+        fse_decode_chunk(csrc, clen, codec_dst, raw_len, scratch.wksp_16k.data());
+    } else if (c == "turbopfor" || c == "p4_neon") {
+        p4_neon_decompress(csrc, clen, codec_dst, raw_len);
+    } else {
+        if (ctx.ddict) {
+            ZSTD_decompress_usingDDict(scratch.zstd_dctx, codec_dst, raw_len, csrc, clen, ctx.ddict);
+        } else if (ctx.dict_mode == "consensus_prefix" && !ctx.raw_dict_buf.empty()) {
+            ZSTD_DCtx_refPrefix(scratch.zstd_dctx, ctx.raw_dict_buf.data(), ctx.raw_dict_buf.size());
+            ZSTD_decompressDCtx(scratch.zstd_dctx, codec_dst, raw_len, csrc, clen);
+        } else {
+            ZSTD_decompressDCtx(scratch.zstd_dctx, codec_dst, raw_len, csrc, clen);
+        }
+    }
+
+    if (needs_unfilter) {
+        invert_prefilter(filter_name, codec_dst, final_dst, raw_len, stride, elem_bits);
+    }
+}
+
+bool parse_zstd_codec(const std::string& name, int& level, bool& long27) {
+    long27 = false;
+    if (name == "zstd1") { level = 1; return true; }
+    if (name == "zstd3" || name == "zstd") { level = 3; return true; }
+    if (name == "zstd12") { level = 12; return true; }
+    if (name == "zstd19") { level = 19; return true; }
+    if (name == "zstd_long27" || name == "zstd19_long") { level = 19; long27 = true; return true; }
+    return false;
+}
+
+bool is_compatible_dict_codec(const std::string& dict_mode, const std::string& codec_name, const std::string& chunk_lbl) {
+    if (dict_mode == "none") return true;
+    int zl = 3;
+    bool zlong = false;
+    bool is_zstd = parse_zstd_codec(codec_name, zl, zlong);
+    if (chunk_lbl == "layer") return false;  // Layer slab has nothing left to amortize across
+    if (dict_mode == "layer_zdict") return is_zstd && !zlong;
+    if (dict_mode == "consensus_prefix") return (codec_name == "lz4" || codec_name == "lz4_hc" || (is_zstd && !zlong));
+    if (dict_mode == "layer_shared_table") return (codec_name == "huf0");
+    return false;
+}
+
+struct ChunkCorpus {
+    std::vector<std::vector<uint8_t>> chunks;
+    std::vector<size_t> strides;
+    std::vector<uint8_t> consensus_prefix;
+    uint64_t total_raw_bytes = 0;
+};
+
+ChunkCorpus build_chunk_corpus(
+    const std::vector<TensorDescriptor>& tensors,
+    const std::string& chunk_label,
+    size_t max_bytes) {
+    ChunkCorpus corp{};
+    if (tensors.empty()) return corp;
+
+    auto parse_fixed_bytes = [](const std::string& s) -> size_t {
+        if (s == "256" || s == "256b") return 256;
+        if (s == "512" || s == "512b") return 512;
+        if (s == "1k" || s == "1kb" || s == "1024") return 1024;
+        if (s == "4k" || s == "4kb" || s == "4096") return 4096;
+        if (s == "16k" || s == "16kb" || s == "16384") return 16384;
+        if (s == "64k" || s == "64kb" || s == "65536") return 65536;
+        if (s == "256k" || s == "256kb" || s == "262144") return 262144;
+        return 0;
+    };
+
+    size_t fixed_sz = parse_fixed_bytes(chunk_label);
+    uint32_t elem_bits = logical_bit_width(tensors[0].dtype);
+
+    auto stride_bytes_for = [&](const TensorDescriptor& td) -> size_t {
+        if (elem_bits == 4) return std::max<size_t>(1, static_cast<size_t>(td.cols / 2));
+        return std::max<size_t>(1, static_cast<size_t>((td.cols * elem_bits) / 8));
+    };
+
+    if (chunk_label == "expert" || chunk_label == "expert_bundle") {
+        std::map<std::pair<int32_t, int32_t>, std::vector<const TensorDescriptor*>> by_exp;
+        for (const auto& td : tensors) {
+            by_exp[{td.layer_idx, td.expert_idx}].push_back(&td);
+        }
+        size_t per_exp_cap = std::max<size_t>(65536, max_bytes / std::max<size_t>(1, std::min<size_t>(by_exp.size(), 4)));
+        for (const auto& [k, grp] : by_exp) {
+            if (corp.total_raw_bytes >= max_bytes) break;
+            std::vector<uint8_t> bundle;
+            size_t st = stride_bytes_for(*grp[0]);
+            size_t bundle_cap = std::min<size_t>(per_exp_cap, max_bytes - corp.total_raw_bytes);
+            for (const auto* tdp : grp) {
+                if (bundle.size() >= bundle_cap) break;
+                size_t take = std::min<size_t>(tdp->byte_length, bundle_cap - bundle.size());
+                auto v = MmapArena::instance().acquire(tdp->shard_path, tdp->byte_offset, take, true);
+                bundle.insert(bundle.end(), v.data(), v.data() + v.size());
+            }
+            if (!bundle.empty()) {
+                corp.total_raw_bytes += bundle.size();
+                corp.chunks.push_back(std::move(bundle));
+                corp.strides.push_back(std::min(st, corp.chunks.back().size()));
+            }
+        }
+    } else if (chunk_label == "layer" || chunk_label == "layer_slab") {
+        std::map<int32_t, std::vector<const TensorDescriptor*>> by_layer;
+        for (const auto& td : tensors) by_layer[td.layer_idx].push_back(&td);
+        for (const auto& [l, grp] : by_layer) {
+            if (corp.total_raw_bytes >= max_bytes) break;
+            std::vector<uint8_t> slab;
+            size_t st = stride_bytes_for(*grp[0]);
+            size_t slab_cap = max_bytes - corp.total_raw_bytes;
+            for (const auto* tdp : grp) {
+                if (slab.size() >= slab_cap) break;
+                size_t take = std::min<size_t>(tdp->byte_length, slab_cap - slab.size());
+                auto v = MmapArena::instance().acquire(tdp->shard_path, tdp->byte_offset, take, true);
+                slab.insert(slab.end(), v.data(), v.data() + v.size());
+            }
+            if (!slab.empty()) {
+                corp.total_raw_bytes += slab.size();
+                corp.chunks.push_back(std::move(slab));
+                corp.strides.push_back(std::min(st, corp.chunks.back().size()));
+            }
+        }
+    } else if (fixed_sz > 0) {
+        for (const auto& td : tensors) {
+            if (corp.total_raw_bytes >= max_bytes) break;
+            size_t td_take = std::min<size_t>(td.byte_length, max_bytes - corp.total_raw_bytes);
+            auto v = MmapArena::instance().acquire(td.shard_path, td.byte_offset, td_take, true);
+            size_t st = stride_bytes_for(td);
+            for (size_t off = 0; off < v.size() && corp.total_raw_bytes < max_bytes; off += fixed_sz) {
+                size_t take = std::min(fixed_sz, v.size() - off);
+                corp.chunks.emplace_back(v.data() + off, v.data() + off + take);
+                corp.strides.push_back(std::min(st, take));
+                corp.total_raw_bytes += take;
+            }
+        }
+    } else {
+        // "tensor"
+        for (const auto& td : tensors) {
+            if (corp.total_raw_bytes >= max_bytes) break;
+            size_t take = std::min<size_t>(td.byte_length, max_bytes - corp.total_raw_bytes);
+            auto v = MmapArena::instance().acquire(td.shard_path, td.byte_offset, take, true);
+            corp.chunks.emplace_back(v.data(), v.data() + v.size());
+            corp.strides.push_back(std::min(stride_bytes_for(td), corp.chunks.back().size()));
+            corp.total_raw_bytes += v.size();
+        }
+    }
+
+    // Build consensus prefix buffer (byte-wise mode across first min_len bytes of up to 16 chunks)
+    if (corp.chunks.size() >= 2) {
+        size_t p_len = std::min<size_t>(corp.chunks[0].size(), 65536);
+        for (size_t i = 1; i < std::min<size_t>(corp.chunks.size(), 16); ++i) {
+            p_len = std::min(p_len, corp.chunks[i].size());
+        }
+        corp.consensus_prefix.resize(p_len, 0);
+        uint16_t cnts[256];
+        size_t n_use = std::min<size_t>(corp.chunks.size(), 16);
+        for (size_t pos = 0; pos < p_len; ++pos) {
+            std::memset(cnts, 0, sizeof(cnts));
+            for (size_t c = 0; c < n_use; ++c) cnts[corp.chunks[c][pos]]++;
+            uint16_t best_c = cnts[0];
+            uint8_t best_v = 0;
+            for (uint32_t v = 1; v < 256; ++v) {
+                if (cnts[v] > best_c) {
+                    best_c = cnts[v];
+                    best_v = static_cast<uint8_t>(v);
+                }
+            }
+            corp.consensus_prefix[pos] = best_v;
+        }
+    }
+    return corp;
+}
+
+}  // namespace
+
+std::vector<uint8_t> test_filter_codec_roundtrip(
+    const uint8_t* data,
+    size_t len,
+    size_t stride_cols,
+    uint32_t elem_bits,
+    const std::string& filter_name,
+    const std::string& codec_name) {
+    std::vector<uint8_t> filtered(len);
+    apply_prefilter(filter_name, data, filtered.data(), len, stride_cols, elem_bits);
+
+    PreparedCodecContext ctx;
+    ctx.codec = codec_name;
+    ctx.dict_mode = "none";
+    parse_zstd_codec(codec_name, ctx.zstd_level, ctx.zstd_long27);
+
+    std::vector<uint8_t> comp = compress_one_chunk(filtered.data(), len, ctx);
+    std::vector<uint8_t> out(len);
+    ThreadDecodeScratch scratch;
+    decompress_and_unfilter_one(
+        comp.data(), comp.size(), out.data(), len, stride_cols, elem_bits, filter_name, ctx, scratch);
+    return out;
+}
+
+std::vector<CodecBenchmarkPoint> run_probe_p7(
+    const std::vector<TensorDescriptor>& tensors,
+    const P7SweepConfig& cfg) {
+    std::vector<CodecBenchmarkPoint> results;
+    if (tensors.empty()) return results;
+
+    uint32_t elem_bits = logical_bit_width(tensors[0].dtype);
+
+    for (const auto& chunk_lbl : cfg.chunks) {
+        ChunkCorpus corp = build_chunk_corpus(tensors, chunk_lbl, cfg.max_eval_bytes);
+        if (corp.chunks.empty() || corp.total_raw_bytes == 0) continue;
+
+        uint64_t avg_chunk_bytes = corp.total_raw_bytes / corp.chunks.size();
+
+        for (const auto& filt : cfg.filters) {
+            // Pre-filter all chunks once
+            std::vector<std::vector<uint8_t>> filtered_chunks(corp.chunks.size());
+            for (size_t i = 0; i < corp.chunks.size(); ++i) {
+                filtered_chunks[i].resize(corp.chunks[i].size());
+                apply_prefilter(filt, corp.chunks[i].data(), filtered_chunks[i].data(),
+                                corp.chunks[i].size(), corp.strides[i], elem_bits);
+            }
+
+            // Build filtered consensus prefix if needed
+            std::vector<uint8_t> filtered_consensus;
+            if (!corp.consensus_prefix.empty()) {
+                filtered_consensus.resize(corp.consensus_prefix.size());
+                apply_prefilter(filt, corp.consensus_prefix.data(), filtered_consensus.data(),
+                                corp.consensus_prefix.size(),
+                                std::min(corp.strides[0], corp.consensus_prefix.size()), elem_bits);
+            }
+
+            for (const auto& codec : cfg.codecs) {
+                // Skip zstd19 on huge slabs unless explicitly zstd_long27 or small corpus to keep sweep fast
+                for (const auto& dmode : cfg.dict_modes) {
+                    if (!is_compatible_dict_codec(dmode, codec, chunk_lbl)) continue;
+
+                    PreparedCodecContext ctx;
+                    ctx.codec = codec;
+                    ctx.dict_mode = dmode;
+                    parse_zstd_codec(codec, ctx.zstd_level, ctx.zstd_long27);
+
+                    if (dmode == "layer_zdict") {
+                        if (filtered_chunks.size() < 4) continue;
+                        std::vector<uint8_t> concat_samples;
+                        std::vector<size_t> sample_sizes;
+                        for (size_t i = 0; i < std::min<size_t>(filtered_chunks.size(), 32); ++i) {
+                            if (filtered_chunks[i].size() < 64) continue;
+                            concat_samples.insert(concat_samples.end(),
+                                                  filtered_chunks[i].begin(), filtered_chunks[i].end());
+                            sample_sizes.push_back(filtered_chunks[i].size());
+                        }
+                        if (sample_sizes.size() < 4 || concat_samples.size() < 4096) continue;
+                        size_t dict_cap = std::min<size_t>(32768, concat_samples.size() / 2);
+                        ctx.raw_dict_buf.resize(dict_cap);
+                        size_t dsz = ZDICT_trainFromBuffer(
+                            ctx.raw_dict_buf.data(), ctx.raw_dict_buf.size(),
+                            concat_samples.data(), sample_sizes.data(), static_cast<unsigned>(sample_sizes.size()));
+                        if (ZDICT_isError(dsz) || dsz == 0) continue;
+                        ctx.raw_dict_buf.resize(dsz);
+                        ctx.cdict = ZSTD_createCDict(ctx.raw_dict_buf.data(), ctx.raw_dict_buf.size(), ctx.zstd_level);
+                        ctx.ddict = ZSTD_createDDict(ctx.raw_dict_buf.data(), ctx.raw_dict_buf.size());
+                    } else if (dmode == "consensus_prefix") {
+                        if (filtered_consensus.empty()) continue;
+                        ctx.raw_dict_buf = filtered_consensus;
+                    } else if (dmode == "layer_shared_table") {
+                        if (filtered_chunks.size() < 2) continue;
+                        ctx.shared_huf.build_from_samples(filtered_chunks);
+                        if (!ctx.shared_huf.valid) continue;
+                    }
+
+                    // Cap slow level >= 12 zstd empirical-ceiling sweeps to <= 2 MB so `scan`/`codecs` stay < 3s
+                    size_t eval_chunk_count = filtered_chunks.size();
+                    uint64_t active_raw_bytes = corp.total_raw_bytes;
+                    if (ctx.zstd_level >= 12 && corp.total_raw_bytes > 2ULL * 1024 * 1024) {
+                        uint64_t acc_b = 0;
+                        eval_chunk_count = 0;
+                        for (size_t i = 0; i < filtered_chunks.size(); ++i) {
+                            acc_b += filtered_chunks[i].size();
+                            eval_chunk_count++;
+                            if (acc_b >= 2ULL * 1024 * 1024) break;
+                        }
+                        active_raw_bytes = acc_b;
+                    }
+
+                    // Compress evaluated chunks
+                    std::vector<std::vector<uint8_t>> comp_chunks(eval_chunk_count);
+                    uint64_t comp_payload_bytes = 0;
+                    for (size_t i = 0; i < eval_chunk_count; ++i) {
+                        comp_chunks[i] = compress_one_chunk(filtered_chunks[i].data(), filtered_chunks[i].size(), ctx);
+                        comp_payload_bytes += comp_chunks[i].size();
+                    }
+
+                    uint64_t shared_bytes = ctx.shared_bytes_overhead();
+                    uint64_t total_comp_bytes = comp_payload_bytes + shared_bytes;
+
+                    // Verify 100% bit-exact roundtrip before timing
+                    std::vector<std::vector<uint8_t>> out_bufs(eval_chunk_count);
+                    bool verified = true;
+                    {
+                        ThreadDecodeScratch verify_scratch;
+                        for (size_t i = 0; i < eval_chunk_count; ++i) {
+                            out_bufs[i].assign(corp.chunks[i].size(), 0);
+                            decompress_and_unfilter_one(
+                                comp_chunks[i].data(), comp_chunks[i].size(),
+                                out_bufs[i].data(), corp.chunks[i].size(),
+                                corp.strides[i], elem_bits, filt, ctx, verify_scratch);
+                            if (out_bufs[i] != corp.chunks[i]) {
+                                verified = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Live hardware-calibrated 1T and NT decompression benchmark (under benchmark mutex)
+                    double gbps_1t = 0.0;
+                    double gbps_nt = 0.0;
+                    uint32_t nt = std::max<uint32_t>(1, cfg.multi_threads);
+                    {
+                        std::lock_guard<std::mutex> b_lock(hardware_benchmark_mutex());
+                        pin_current_thread_pcore_qos();
+
+                        // Target >= 32 MB decoded or at least 2 passes
+                        size_t passes_1t = std::max<size_t>(
+                            2, static_cast<size_t>((32ULL * 1024 * 1024) / std::max<uint64_t>(1, active_raw_bytes)));
+                        passes_1t = std::min<size_t>(passes_1t, 64);
+
+                        ThreadDecodeScratch s1;
+                        auto t0 = std::chrono::steady_clock::now();
+                        for (size_t p = 0; p < passes_1t; ++p) {
+                            for (size_t i = 0; i < eval_chunk_count; ++i) {
+                                decompress_and_unfilter_one(
+                                    comp_chunks[i].data(), comp_chunks[i].size(),
+                                    out_bufs[i].data(), corp.chunks[i].size(),
+                                    corp.strides[i], elem_bits, filt, ctx, s1);
+                            }
+                        }
+                        auto t1 = std::chrono::steady_clock::now();
+                        double sec_1t = std::chrono::duration<double>(t1 - t0).count();
+                        double bytes_1t = static_cast<double>(active_raw_bytes) * static_cast<double>(passes_1t);
+                        gbps_1t = (sec_1t > 0.0) ? (bytes_1t / (sec_1t * 1e9)) : 0.0;
+
+                        if (nt > 1 && eval_chunk_count >= 2) {
+                            size_t total_jobs = eval_chunk_count * passes_1t;
+                            std::vector<ThreadDecodeScratch> worker_scratch(nt);
+                            // Replicate output buffers per thread to prevent false sharing / write races
+                            std::vector<std::vector<uint8_t>> thread_out(nt);
+                            size_t max_chunk_sz = 0;
+                            for (size_t i = 0; i < eval_chunk_count; ++i) {
+                                max_chunk_sz = std::max(max_chunk_sz, corp.chunks[i].size());
+                            }
+                            for (uint32_t w = 0; w < nt; ++w) thread_out[w].resize(max_chunk_sz);
+
+                            auto mt0 = std::chrono::steady_clock::now();
+                            parallel_for(total_jobs, nt, [&](size_t job_idx, size_t wid) {
+                                size_t ci = job_idx % eval_chunk_count;
+                                decompress_and_unfilter_one(
+                                    comp_chunks[ci].data(), comp_chunks[ci].size(),
+                                    thread_out[wid].data(), corp.chunks[ci].size(),
+                                    corp.strides[ci], elem_bits, filt, ctx, worker_scratch[wid]);
+                            });
+                            auto mt1 = std::chrono::steady_clock::now();
+                            double sec_nt = std::chrono::duration<double>(mt1 - mt0).count();
+                            gbps_nt = (sec_nt > 0.0) ? (bytes_1t / (sec_nt * 1e9)) : gbps_1t;
+                        } else {
+                            gbps_nt = gbps_1t;
+                        }
+                    }
+
+                    uint64_t logical_elems = logical_element_count(active_raw_bytes, tensors[0].dtype);
+                    double ratio = total_comp_bytes ? static_cast<double>(active_raw_bytes) / total_comp_bytes : 1.0;
+                    double eff_bpw = logical_elems ? (static_cast<double>(total_comp_bytes) * 8.0) / logical_elems : 8.0;
+
+                    auto calc_net_io = [&](double decomp_gbps) -> double {
+                        if (decomp_gbps <= 0.0 || cfg.disk_bw_gbps <= 0.0) return 0.0;
+                        double raw_gb = static_cast<double>(active_raw_bytes) / 1e9;
+                        double comp_gb = static_cast<double>(total_comp_bytes) / 1e9;
+                        double t_io = comp_gb / cfg.disk_bw_gbps;
+                        double t_cpu = raw_gb / decomp_gbps;
+                        return raw_gb / (t_io + t_cpu);
+                    };
+
+                    CodecBenchmarkPoint pt{};
+                    pt.chunk_label = chunk_lbl;
+                    pt.chunk_bytes_avg = avg_chunk_bytes;
+                    pt.filter_name = filt;
+                    pt.codec_name = codec;
+                    pt.dict_mode = dmode;
+                    pt.raw_bytes = active_raw_bytes;
+                    pt.compressed_bytes = total_comp_bytes;
+                    pt.shared_dict_bytes = shared_bytes;
+                    pt.ratio = ratio;
+                    pt.effective_bpw = eff_bpw;
+                    pt.decomp_1t_gbps = gbps_1t;
+                    pt.decomp_nt_gbps = gbps_nt;
+                    pt.multi_threads = nt;
+                    pt.net_io_1t_gbps = calc_net_io(gbps_1t);
+                    pt.net_io_nt_gbps = calc_net_io(gbps_nt);
+                    pt.io_accelerating = (pt.net_io_1t_gbps > cfg.disk_bw_gbps);
+                    pt.bit_exact_verified = verified;
+                    results.push_back(std::move(pt));
+                }
+            }
+        }
+    }
+
+    // Mark 2D Pareto frontier (maximizing ratio AND maximizing decomp_1t_gbps)
+    for (size_t i = 0; i < results.size(); ++i) {
+        bool dominated = false;
+        for (size_t j = 0; j < results.size(); ++j) {
+            if (i == j) continue;
+            bool ge_both = (results[j].ratio >= results[i].ratio) &&
+                           (results[j].decomp_1t_gbps >= results[i].decomp_1t_gbps);
+            bool gt_one = (results[j].ratio > results[i].ratio + 1e-4) ||
+                          (results[j].decomp_1t_gbps > results[i].decomp_1t_gbps + 1e-3);
+            if (ge_both && gt_one) {
+                dominated = true;
+                break;
+            }
+        }
+        results[i].is_pareto = !dominated;
+    }
+
+    std::sort(results.begin(), results.end(), [](const auto& a, const auto& b) {
+        if (a.net_io_1t_gbps != b.net_io_1t_gbps) return a.net_io_1t_gbps > b.net_io_1t_gbps;
+        return a.ratio > b.ratio;
+    });
+    return results;
+}
+
+}  // namespace wxray
