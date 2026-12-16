@@ -73,6 +73,10 @@ wxray codecs <checkpoint_path> \
 * If `scan` or `inspect` flags `ANOMALY_LAYERS: [0]` (e.g., Layer 0 or final layer has 10–100x higher escape rate than interior layers), inspect them separately (`-m "layers.0.*.scales"` vs `-m "layers.[1-5].*.scales"`).
 * Size static `sim` sidecar limits (`max_static_escape_buffer_bytes_per_expert`, `max_escape_rate_p99`) to the worst outlier expert, and include a per-tensor 1-byte header fallback mode (e.g., raw passthrough or 2-bit/4-bit fallback) in custom kernels so interior layers stay maximally compressed while outlier layers stay fast and bit-exact.
 
+**Finished-Quant Bitstream Audit & Sparse Lookup Table (`Engram` / Embedding) Latency Playbook:**
+* **Entropy saturation check on custom quantized bitstreams (e.g., `U16` STQ `.trellis` / `.trellis_pm`):** An optimal fixed-rate trellis/lattice stream exhibits `H0 >= 15.99 / 16.00 bits`, `65,536 / 65,536` active `U16` codes, flat bitplanes $P(b_k=1) \approx 0.50$, and `1.000x` across all `P7` codecs. Look instead for untouched companion tables (`FP8`/`E8M0` `engram.embed`, `BF16` vision/MTP/routers, or `FP16`/`BF16` scales).
+* **Dense GEMM vs. Sparse Row-Gather Read Amplification:** Multi-KB (`16 KB` / `expert`) `Zstd` or `HUF0` chunks are ideal for dense GEMM weights/experts (streamed end-to-end per token), **but never put `16 KB+` multi-row LZ/Zstd chunks on sparse hash/token lookup tables** (`engram.embed`, `embed_tokens`, `per_layer_embed`): random row gathers suffer `64x+` read/decompress amplification during prompt prefill! Instead, use **per-row (`256 B`) coding** (fixed-slot bit-stripping + `3-bit` scale LUT, or per-row global-shared-table `4-way rANS`/`Huffman`—`< 0.08%` decode latency hit; see [engram_fp8_per_row_latency_bench.cpp](./examples/engram_fp8_per_row_latency_bench.cpp)).
+
 ### Step 4: Bit-Exact Framing & Tail Simulation (`wxray sim`)
 Validate exact compressed byte counts, alignment padding, worst-expert sidecar high-water marks, and full round-trip hardware SHA-256 parity before writing C++/NEON or Metal code:
 
