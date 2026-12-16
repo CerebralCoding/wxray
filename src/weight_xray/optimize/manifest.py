@@ -19,6 +19,7 @@ class ProposerConfig(BaseModel):
     temperature: float = 0.6
     reasoning_effort: str = "low"
     truncation_rescue_prefill: bool = True
+    tokenizer_path: str | None = None
 
 
 class ObjectivesConfig(BaseModel):
@@ -48,6 +49,26 @@ class OptimizerManifest(BaseModel):
     )
 
 
+def _resolve_manifest_path(base_dir: Path, raw_val: str | None) -> str | None:
+    if raw_val is None:
+        return None
+    s = str(raw_val).strip()
+    if not s:
+        return None
+    p = Path(s).expanduser()
+    if not p.is_absolute():
+        cand = base_dir / p
+        if cand.exists():
+            return str(cand.resolve())
+    return s
+
+
 def load_optimizer_manifest(path: str | Path) -> OptimizerManifest:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    return OptimizerManifest.model_validate(raw)
+    manifest_file = Path(path).expanduser().resolve()
+    base_dir = manifest_file.parent
+    raw = json.loads(manifest_file.read_text(encoding="utf-8"))
+    man = OptimizerManifest.model_validate(raw)
+    man.checkpoint = _resolve_manifest_path(base_dir, man.checkpoint) or man.checkpoint
+    man.baseline_kernel = _resolve_manifest_path(base_dir, man.baseline_kernel)
+    man.proposer.tokenizer_path = _resolve_manifest_path(base_dir, man.proposer.tokenizer_path)
+    return man

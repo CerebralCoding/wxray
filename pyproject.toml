@@ -22,6 +22,7 @@ dependencies = [
 proposals = [
     "httpx>=0.27",
     "openai>=1.40",
+    "tokenizers>=0.22",
 ]
 dev = [
     "gguf>=0.10",

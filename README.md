@@ -191,7 +191,7 @@ wxray verify-kernel /path/to/bf16_model \
   * [`csrc/probes/`](csrc/probes/) — Vectorized probes `P1–P6`, `P7` multi-chunk pre-filter/codec engine (including dual-plane `huf0`, `trit_pack5`/`trit_huf0`, and clean-room BSD/MIT `p4_neon`), and `P8` quantization suitability engine (`STQ`, `GSQ`, `AWQ`, `SVDQuant`).
   * [`csrc/sim/`](csrc/sim/) — Bit-exact framing, `bf16_exponent_split` / `fp32_exponent_split`, `lut_oob`, `bimodal_fp4_block32`, `trit_pack5`, and `pfor_tiled` simulator.
   * [`csrc/harness/`](csrc/harness/) — Fork-isolated `PROT_NONE` ARM64 NEON and Apple Metal compute verification & benchmarking runners.
-* [`src/weight_xray/`](src/weight_xray/) — Multi-format catalog reader (`.safetensors`, MLX, `.gguf`), RCO target-RAM mixed-precision advisor (`advisor.py`), diagnostics heuristics, token-budgeted X-Ray & JSON renderers, CLI, and multi-turn `optimize-engine`.
+* [`src/weight_xray/`](src/weight_xray/) — Multi-format catalog reader (`.safetensors`, MLX, `.gguf`), RCO target-RAM mixed-precision advisor (`advisor.py`), diagnostics heuristics, token-budgeted X-Ray & JSON renderers (with optional exact pack `proposer.tokenizer_path` `Tokenizer`/`CompiledTokenizer` budgeting & token-level truncation), CLI, and multi-turn `optimize-engine`.
 * [`.agents/skills/wxray/`](.agents/skills/wxray/) — Turnkey agent skill (`SKILL.md`, DSL/ABI reference, triage script, and ready-to-run JSON + NEON C++ examples).
 * [`weight_xray_specification.md`](weight_xray_specification.md) — Complete mathematical and systems architecture specification.
 * [`tests/`](tests/) — End-to-end automated test suite across `.safetensors`, MLX `U32` quantized checkpoints, `.gguf` blocks, simulator pipelines, and NEON/Metal hardware verification.

@@ -2,17 +2,73 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from weight_xray.catalog import CheckpointCatalog, EquivalenceGroup
 from weight_xray.runner import compute_checkpoint_ram_rollup, compute_group_footprint_estimates
 
 _KNOWN_SHORT_ROLES = {"w1", "w2", "w3", "fc1", "fc2", "qkv", "wq", "wk", "wv", "wo"}
+_TOKENIZER_CACHE: dict[str, Any] = {}
 
 
-def estimate_token_count(text: str) -> int:
-    """Conservative offline token estimator for dense numeric/symbol ASCII digests."""
+def _load_fast_tokenizer(tokenizer_path: str | Path) -> Any:
+    p = Path(tokenizer_path).expanduser()
+    tok_file = (p / "tokenizer.json") if p.is_dir() else p
+    key = str(tok_file.resolve())
+    cached = _TOKENIZER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from tokenizers import Tokenizer
+
+    tk = Tokenizer.from_file(key)
+    if callable(getattr(tk, "no_truncation", None)):
+        tk.no_truncation()
+    elif getattr(tk, "truncation", None) is not None:
+        try:
+            tk.truncation = None
+        except AttributeError:
+            pass
+    if callable(getattr(tk, "no_padding", None)):
+        tk.no_padding()
+    elif getattr(tk, "padding", None) is not None:
+        try:
+            tk.padding = None
+        except AttributeError:
+            pass
+    runner = tk.compile() if callable(getattr(tk, "compile", None)) else tk
+    _TOKENIZER_CACHE[key] = runner
+    return runner
+
+
+def estimate_token_count(text: str, tokenizer_path: str | Path | None = None) -> int:
+    """Exact token count when non-empty `tokenizer_path` (`tokenizer.json` or model pack) is given,
+    else conservative offline estimator for dense numeric/symbol ASCII digests."""
+    if not text:
+        return 1
+    if tokenizer_path is not None and str(tokenizer_path).strip():
+        runner = _load_fast_tokenizer(tokenizer_path)
+        return max(1, len(runner.encode(text, add_special_tokens=False).ids))
     return max(1, int(len(text) / 3.2))
+
+
+def truncate_text_to_tokens(
+    text: str,
+    max_tokens: int,
+    tokenizer_path: str | Path | None = None,
+) -> str:
+    """Truncate `text` to at most `max_tokens` using the exact pack tokenizer when provided."""
+    if max_tokens <= 0 or not text:
+        return ""
+    if tokenizer_path is not None and str(tokenizer_path).strip():
+        runner = _load_fast_tokenizer(tokenizer_path)
+        ids = runner.encode(text, add_special_tokens=False).ids
+        if len(ids) <= max_tokens:
+            return text
+        if hasattr(runner, "decode"):
+            return str(runner.decode(list(ids[:max_tokens]), skip_special_tokens=False))
+    # Conservative 2.2 chars/token bound for dense C++/Metal symbols when offline
+    return text[: int(max_tokens * 2.2)]
 
 
 def _fmt_bytes(num_bytes: int) -> str:
@@ -306,6 +362,7 @@ def render_xray_digest(
     group_results: list[tuple[EquivalenceGroup, dict[str, Any], list[str]]],
     disk_bw_gbps: float = 7.5,
     max_tokens: int = 2500,
+    tokenizer_path: str | Path | None = None,
 ) -> str:
     rollup = compute_checkpoint_ram_rollup(catalog.total_bytes, group_results)
     raw_b = int(rollup["before_bytes"])
@@ -338,7 +395,7 @@ def render_xray_digest(
         for grp, probes, diag in group_results
     ]
     full_text = header + "\n" + ("\n" + ("-" * 78) + "\n").join(blocks)
-    if estimate_token_count(full_text) <= max_tokens:
+    if estimate_token_count(full_text, tokenizer_path) <= max_tokens:
         return full_text
 
     compact_blocks = [
@@ -349,7 +406,7 @@ def render_xray_digest(
     running = header
     for blk in compact_blocks:
         candidate = running + ("\n" if not kept else "\n" + ("-" * 78) + "\n") + blk
-        if estimate_token_count(candidate) > max_tokens - 40 and kept:
+        if estimate_token_count(candidate, tokenizer_path) > max_tokens - 40 and kept:
             omitted = len(compact_blocks) - len(kept)
             running += f"\n... [{omitted} lower-byte equivalence groups omitted to stay <= {max_tokens} tokens]"
             break

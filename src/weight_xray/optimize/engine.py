@@ -19,7 +19,11 @@ from weight_xray.optimize.proposer import (
     extract_code_block,
     query_proposer_async,
 )
-from weight_xray.render_xray import estimate_token_count, render_xray_digest
+from weight_xray.render_xray import (
+    estimate_token_count,
+    render_xray_digest,
+    truncate_text_to_tokens,
+)
 from weight_xray.runner import analyze_equivalence_group
 from weight_xray.sim_dsl import tensor_meta_to_native_dict
 
@@ -124,9 +128,13 @@ def build_initial_synthesis_prompt(
     )
     if baseline_code:
         # Trim baseline code if needed to stay strictly within max_prompt_tokens
-        avail_toks = max(256, manifest.proposer.max_prompt_tokens - estimate_token_count(user_msg) - 120)
-        max_chars = avail_toks * 3
-        user_msg += f"\n[BASELINE KERNEL]\n```cpp\n{baseline_code[:max_chars]}\n```\n"
+        tok_path = manifest.proposer.tokenizer_path
+        used_toks = estimate_token_count(user_msg, tok_path)
+        avail_toks = max(0, manifest.proposer.max_prompt_tokens - used_toks - 120)
+        if avail_toks > 0:
+            trimmed = truncate_text_to_tokens(baseline_code, avail_toks, tok_path)
+            if trimmed:
+                user_msg += f"\n[BASELINE KERNEL]\n```cpp\n{trimmed}\n```\n"
 
     return [
         {
@@ -505,7 +513,12 @@ def run_optimize_engine(
         p7_codecs=["lz4", "lzbitmap", "huf0", "zstd19"],
         p7_dicts=["none", "consensus_prefix", "layer_shared_table"],
     )
-    xray_digest = render_xray_digest(catalog, [(grp, probes, diag)], max_tokens=2400)
+    xray_digest = render_xray_digest(
+        catalog,
+        [(grp, probes, diag)],
+        max_tokens=2400,
+        tokenizer_path=manifest.proposer.tokenizer_path,
+    )
     (out_path / "xray_digest.md").write_text(xray_digest, encoding="utf-8")
 
     stage2_tensors = _build_adversarial_and_sampled_suite(catalog, grp.tensors, probes)
@@ -589,7 +602,7 @@ def run_optimize_engine(
         "manifest_version": manifest.version,
         "checkpoint": str(catalog.path),
         "tensor_group": grp.pattern,
-        "digest_tokens_est": estimate_token_count(xray_digest),
+        "digest_tokens_est": estimate_token_count(xray_digest, manifest.proposer.tokenizer_path),
         "evaluated_candidates": len(evaluations),
         "verified_candidates": len(verified),
         "any_objective_met": any(bool(e.get("objectives_met")) for e in verified),
