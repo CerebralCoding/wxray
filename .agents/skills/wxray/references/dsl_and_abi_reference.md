@@ -8,6 +8,11 @@
 | `Active codes p99 <= 12`, post-`ColMode` `k=4 (2b OOB)` `eps_mean < 0.5%` | Skewed `E8M0` scale distribution + shared column activation spikes | **`2-bit OOB LUT`** (`sub_shared_col_mode` $\rightarrow$ `lut_oob(index_bits: 2, table_entries: 4)` $\rightarrow$ `~2.01 bpw`) |
 | `ANOMALY_LAYERS: [0]` (`Layer 0` has high escapes while `Layers 1..L-1` have `< 0.5%`) | Input/first-layer scale dynamic range wider than interior layers | Tensor-header mode byte in custom kernel: `Mode 1` (`1b` LUT) or `Mode 2` (`2b` LUT) on interior tensors, `Mode 0` (raw/4-bit fallback) when a tensor's packed size >= raw |
 | `P5` `Crushed(0 top-bin) > 30%`, `Dead codes: 0x8` on `fp4_e2m1` | Block-32 `E8M0` scale step crushes 30+ weights into inner `E2M1` bins (`b2 == 0`) | `bimodal_fp4_block32` (`max_top_outliers: 0, 1, 2,` or `3`) $\rightarrow$ `align_pad(128)` |
+| `uint2` / `gguf_tq2_0` with `active_per_tensor_max <= 3` (`3/4` 2-bit codes used) | Ternary `{-1, 0, +1}` stored in 2-bit crumbs wastes 25% of codepoints (`3^5 = 243 <= 256`) | **`trit_pack5`** (`20` 2-bit trits = `5B` $\rightarrow$ `4` base-243 bytes = `1.60 bpw`, **`-20%` lossless**; or `trit_huf0` in `P7` for **`-25%+`** on sparse ternary) |
+| `P8` `kurt_raw >= 4.5` or `mu_raw >= 20` with `mu_wht64 << mu_raw` | Coherent heavy-tailed weight spikes (`embed_tokens`, `out_proj`, `o_proj`) | **`STQ` / `SpinQuant` / `EXL3`** (Block-64 Walsh-Hadamard rotation + Trellis or `>= 4b` RCO protection) |
+| `P8` `kurt_raw ~ 3.1–3.4`, `col_max/med < 2.0`, `STQ - GSQ < 0.25 dB` | Already incoherent Gaussian bulk (`~60%` interior FFN/MLP weights) | **`GSQ` Non-Uniform Scalar** (matches Hadamard SQNR at `3b`/`4b` with **zero runtime WHT cost**) |
+| `P8` `col_max/med >= 2.2` or `AWQ - RTN >= 0.4 dB` | Strong input-channel norm asymmetry (`lm_head`, `q_proj`, `in_proj_z`) | **`AWQ` per-channel scaling / `GPTQ-actorder`** (plus `--allow-permutations` in `P5` for lossless scale sorting) |
+| `P8` `svd_top32_energy_pct >= 32%` and `SVD32 - GSQ > 0.55 dB` | Genuine low-rank spectral bottleneck after Marchenko-Pastur debiasing | **`SVDQuant`** (`rank-32 BF16` low-rank branch + `2b/4b GSQ` residual) |
 | `TurboPFor` within `3%` of `zstd19` | Tight local dynamic range per tile with 1–2 outlier spikes | `pfor_tiled` (`tile_elements: 128`, `max_exceptions: 2`) $\rightarrow$ `align_pad(64)` |
 | `bitshuffle + lzbitmap` or `turbopfor` `NetIO > Disk BW` (1T or 4T) | Immediate zero-kernel SSD/mmap acceleration | Ship Apple `libcompression` (`COMPRESSION_LZBITMAP`) or SIMD `p4_neon` with zero custom GPU shader |
 
@@ -56,6 +61,7 @@
   * `lut_inband`: `index_bits` (`1..4`), reserves `2^k - 1` as inline escape sentinel followed by 8-bit literal.
   * `pfor_tiled`: `tile_elements` (`16..1024`, default `128`), `max_exceptions` (`0..8`, default `2`).
   * `bimodal_fp4_block32`: `max_top_outliers` (`0`, `1`, `2`, or `3`; uses `0`, `1`, or `2` count bits respectively + `96`-bit narrowed `{b3,b1,b0}` stream + `c * 5`-bit top-bin lane indices). *Tip:* Always sweep `max_top_outliers` across `0`, `1`, and `2` in `wxray sim`—`1` saves 1 count bit per block (`0.03125 bpw`) over `2` and often wins when `P(b2=1) <= 2%`.
+  * `trit_pack5`: Lossless 5-trits-per-byte base-243 encoder for 2-bit ternary streams (`uint2` / `gguf_tq2_0`). Automatically discovers the `<= 3` active 2-bit codepoints per tensor (`{s0, s1, s2}` stored in a 4-byte `{mode=1, s0, s1, s2}` header, packing every 5 raw bytes = 20 trits into 4 base-243 bytes = `1.60 bpw`, `-20%` RAM) and falls back losslessly to `{mode=0}` raw passthrough if all 4 codepoints appear.
 * **Framing op**: `align_pad` (`boundary_bytes`: `16`, `64`, `128`, or `16384`).
 
 ---

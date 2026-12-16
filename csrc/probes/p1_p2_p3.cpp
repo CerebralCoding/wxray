@@ -205,6 +205,49 @@ void compute_bitplane_runs_sample(
                 acc.one_ones_sum[b] += cur_len;
             }
         }
+    } else if (bit_width == 2) {
+        size_t n_bytes = std::min(byte_len, max_elems / 4);
+        if (n_bytes == 0) return;
+        for (uint32_t b = 0; b < 2; ++b) {
+            uint8_t prev = 0;
+            uint64_t cur_len = 0;
+            for (size_t i = 0; i < n_bytes; ++i) {
+                uint8_t v = data[i];
+                uint8_t lanes[4] = {
+                    static_cast<uint8_t>((v >> b) & 1U),
+                    static_cast<uint8_t>((v >> (b + 2)) & 1U),
+                    static_cast<uint8_t>((v >> (b + 4)) & 1U),
+                    static_cast<uint8_t>((v >> (b + 6)) & 1U),
+                };
+                for (uint8_t bit : lanes) {
+                    if (cur_len == 0) {
+                        prev = bit;
+                        cur_len = 1;
+                    } else if (bit == prev) {
+                        cur_len++;
+                    } else {
+                        if (prev == 0) {
+                            acc.zero_runs[b]++;
+                            acc.zero_ones_sum[b] += cur_len;
+                        } else {
+                            acc.one_runs[b]++;
+                            acc.one_ones_sum[b] += cur_len;
+                        }
+                        prev = bit;
+                        cur_len = 1;
+                    }
+                }
+            }
+            if (cur_len > 0) {
+                if (prev == 0) {
+                    acc.zero_runs[b]++;
+                    acc.zero_ones_sum[b] += cur_len;
+                } else {
+                    acc.one_runs[b]++;
+                    acc.one_ones_sum[b] += cur_len;
+                }
+            }
+        }
     } else if (bit_width == 4) {
         size_t n_bytes = std::min(byte_len, max_elems / 2);
         if (n_bytes == 0) return;
@@ -332,7 +375,18 @@ P1P2P3CombinedResult run_probes_p1_p2_p3(
         const uint8_t* ptr = view.data();
         size_t blen = view.size();
 
-        if (W == 4) {
+        if (W == 2) {
+            acc.num_elems = blen * 4;
+            uint64_t h4[4] = {0, 0, 0, 0};
+            for (size_t i = 0; i < blen; ++i) {
+                uint8_t b = ptr[i];
+                h4[b & 3U]++;
+                h4[(b >> 2) & 3U]++;
+                h4[(b >> 4) & 3U]++;
+                h4[(b >> 6) & 3U]++;
+            }
+            for (size_t k = 0; k < 4; ++k) acc.hist[k] = h4[k];
+        } else if (W == 4) {
             acc.num_elems = blen * 2;
             uint64_t h16[16];
             histogram_nibbles_fast(ptr, blen, h16);

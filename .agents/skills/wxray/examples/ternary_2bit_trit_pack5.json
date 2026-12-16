@@ -1,0 +1,12 @@
+{
+  "name": "ternary_2bit_trit_pack5_lossless",
+  "target_match": "layers.*.weight",
+  "scope": "per_tensor",
+  "pipeline": [
+    { "op": "trit_pack5" },
+    { "op": "align_pad", "boundary_bytes": 128 }
+  ],
+  "constraints": {
+    "require_bit_exact_sha256": true
+  }
+}

@@ -82,8 +82,17 @@ def synthesize_group_diagnosis(
                 f"(saves {saved_gb1:.2f} GB, max_esc={max_esc1:,})."
             )
 
-    # 3. P5 Coupled FP4 bimodal & dead-codepoint diagnosis
-    if p5:
+    # 3. P5 Coupled FP4 bimodal, 2-bit ternary trit_pack5 & dead-codepoint diagnosis
+    max_act_2b = int(p2.get("active_per_tensor_max") or p2.get("active_codepoints_global", 4)) if p2 else 4
+    if logical_dtype in ("uint2", "gguf_tq2_0") and p2 and max_act_2b <= 3:
+        w_share = (64.0 / 66.0) if logical_dtype == "gguf_tq2_0" else 1.0
+        saved_trit_gb = (group_total_bytes * w_share * 0.20) / 1e9
+        best_simd_bpw = min(best_simd_bpw, 1.60)
+        bullets.append(
+            f"Ternary-in-2bit container detected ({max_act_2b}/4 active codes/tensor): "
+            f"5-trits-per-byte base-243 packing (trit_pack5) cuts 2.00 -> 1.60 bpw (-{w_share * 20.0:.1f}%, saves {saved_trit_gb:.2f} GB losslessly)."
+        )
+    elif p5 and bit_w == 4:
         dead_w = p5.get("dead_weight_codes") or []
         bimodal_sav = float(p5.get("bimodal_est_savings_bpw", 0.0) or 0.0)
         crushed_pct = float(p5.get("blocks_max_bin_le_3_pct", 0.0) or 0.0)
@@ -95,6 +104,21 @@ def synthesize_group_diagnosis(
                 f"{dead_note}{crushed_pct:.1f}% of 32-elem blocks have 0 top-half weights; "
                 f"bimodal 3b/4b block coding saves {bimodal_sav:.2f} bpw ({saved_w_gb:.2f} GB)."
             )
+    if p5 and p5.get("permutation_evaluated") and float(p5.get("permuted_col_delta_savings_bpw", 0.0)) >= 0.08:
+        bullets.append(
+            f"Algebraic channel permutation gain: sorting scale columns drops row-delta H0 by "
+            f"{float(p5['permuted_col_delta_savings_bpw']):.2f} bpw at zero runtime cost."
+        )
+
+    p8 = probes.get("p8_quant_advisor") or {}
+    if p8 and p8.get("is_floating_point"):
+        bullets.append(
+            f"Quant Advisor [{p8.get('recommended_method')}]: mu={p8.get('mu_raw_mean', 0.0):.1f}->{p8.get('mu_wht64_mean', 0.0):.1f} (WHT64), "
+            f"kurt={p8.get('kurtosis_raw_mean', 0.0):.2f}->{p8.get('kurtosis_wht64_mean', 0.0):.2f}, "
+            f"stable_rank={p8.get('stable_rank', 0.0):.1f} (top32={p8.get('svd_top32_energy_pct', 0.0):.1f}%), "
+            f"2b-SQNR RTN/AWQ/GSQ/STQ={p8.get('sqnr2_rtn_db', 0.0):.1f}/{p8.get('sqnr2_awq_db', 0.0):.1f}/"
+            f"{p8.get('sqnr2_gsq_db', 0.0):.1f}/{p8.get('sqnr2_stq_db', 0.0):.1f} dB."
+        )
 
     # 3b. Full-resolution BF16/FP32 exponent-split diagnosis
     if logical_dtype in ("bf16", "fp32") and p1:

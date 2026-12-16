@@ -67,18 +67,43 @@ double conditional_entropy_w_given_s(const uint64_t joint[256][16], uint64_t tot
 }
 
 double evaluate_scale_permutation_gain(const TensorDescriptor& scale_td) {
-    auto view = MmapArena::instance().acquire(scale_td.shard_path, scale_td.byte_offset, scale_td.byte_length, true);
-    size_t cols = scale_td.cols > 0 ? static_cast<size_t>(scale_td.cols) : 1;
-    size_t rows = view.size() / cols;
+    uint32_t sW = logical_bit_width(scale_td.dtype);
+    size_t elem_bytes = std::max<size_t>(1, sW / 8);
+    size_t raw_cols = scale_td.cols > 0 ? static_cast<size_t>(scale_td.cols) : 1;
+    size_t max_read = std::min<size_t>(scale_td.byte_length, 512 * raw_cols * elem_bytes);
+    if (max_read == 0) return 0.0;
+    auto view = MmapArena::instance().acquire(scale_td.shard_path, scale_td.byte_offset, max_read, true);
+    size_t rows = view.size() / (raw_cols * elem_bytes);
     rows = std::min<size_t>(rows, 512);
+    size_t cols = std::min<size_t>(raw_cols, 1024);
     if (rows < 4 || cols < 4) return 0.0;
 
+    std::vector<uint8_t> mat_buf;
     const uint8_t* mat = view.data();
+    size_t row_stride = raw_cols;
+    if (sW == 16) {
+        mat_buf.resize(rows * cols);
+        const uint8_t* raw = view.data();
+        bool is_fp16 = (scale_td.dtype == LogicalDType::FP16);
+        for (size_t r = 0; r < rows; ++r) {
+            for (size_t c = 0; c < cols; ++c) {
+                size_t idx = (r * raw_cols + c) * 2;
+                uint16_t u16 = static_cast<uint16_t>(raw[idx]) | (static_cast<uint16_t>(raw[idx + 1]) << 8);
+                mat_buf[r * cols + c] = is_fp16 ? static_cast<uint8_t>((u16 >> 10) & 0x1F)
+                                                : static_cast<uint8_t>((u16 >> 7) & 0xFF);
+            }
+        }
+        mat = mat_buf.data();
+        row_stride = cols;
+    } else if (sW != 8) {
+        return 0.0;
+    }
+
     auto row_delta_h0 = [&](const std::vector<size_t>& col_order) {
         uint64_t dz_hist[256] = {0};
         uint64_t cnt = 0;
         for (size_t r = 0; r < rows; ++r) {
-            const uint8_t* rp = mat + r * cols;
+            const uint8_t* rp = mat + r * row_stride;
             for (size_t j = 1; j < col_order.size(); ++j) {
                 int8_t d = static_cast<int8_t>(rp[col_order[j]] - rp[col_order[j - 1]]);
                 uint8_t zz = static_cast<uint8_t>((static_cast<uint8_t>(d) << 1) ^ static_cast<uint8_t>(d >> 7));
@@ -117,7 +142,7 @@ double evaluate_scale_permutation_gain(const TensorDescriptor& scale_td) {
             uint64_t dist = 0;
             for (size_t r = 0; r < rows; r += 2) {
                 dist += static_cast<uint64_t>(
-                    std::abs(static_cast<int>(mat[r * cols + cur]) - static_cast<int>(mat[r * cols + cand])));
+                    std::abs(static_cast<int>(mat[r * row_stride + cur]) - static_cast<int>(mat[r * row_stride + cand])));
             }
             if (dist < best_dist) {
                 best_dist = dist;
@@ -146,7 +171,8 @@ P5CouplingResult run_probe_p5(
 
     LogicalDType w_dt = weight_tensors[0].dtype;
     uint32_t W = logical_bit_width(w_dt);
-    if (w_dt == LogicalDType::FP4_E2M1_PACKED_U8) out.weight_dtype = "fp4_e2m1";
+    if (w_dt == LogicalDType::UINT2_PACKED_U8) out.weight_dtype = "uint2";
+    else if (w_dt == LogicalDType::FP4_E2M1_PACKED_U8) out.weight_dtype = "fp4_e2m1";
     else if (w_dt == LogicalDType::UINT4_PACKED_U8) out.weight_dtype = "uint4";
     else if (w_dt == LogicalDType::INT4_PACKED_U8) out.weight_dtype = "int4";
     else if (w_dt == LogicalDType::FP8_E4M3) out.weight_dtype = "fp8_e4m3";
@@ -205,7 +231,41 @@ P5CouplingResult run_probe_p5(
         }
         acc.pair16_count = n_pairs;
 
-        if (W == 4) {
+        if (W == 2) {
+            size_t blk_elems = std::max<size_t>(4, (out.block_size / 4) * 4);
+            size_t blk_bytes = blk_elems / 4;
+            size_t n_blocks = (blk_bytes > 0) ? (scan_bytes / blk_bytes) : 0;
+            acc.total_blocks = n_blocks;
+            acc.total_elems = n_blocks * blk_elems;
+            uint8_t prev_c = 0;
+            bool has_prev = false;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const uint8_t* bp = w_ptr + b * blk_bytes;
+                uint16_t active_mask = 0;
+                for (size_t j = 0; j < blk_bytes; ++j) {
+                    uint8_t bv = bp[j];
+                    uint8_t cs[4] = {
+                        static_cast<uint8_t>(bv & 3U),
+                        static_cast<uint8_t>((bv >> 2) & 3U),
+                        static_cast<uint8_t>((bv >> 4) & 3U),
+                        static_cast<uint8_t>((bv >> 6) & 3U),
+                    };
+                    for (uint8_t c : cs) {
+                        acc.nib_hist[c]++;
+                        active_mask |= static_cast<uint16_t>(1U << c);
+                        if (c == 1) acc.zero_elems++;  // standard symmetric ternary {-1,0,+1} -> {0,1,2} zero bin
+                        if (has_prev) {
+                            acc.markov_joint[prev_c][c]++;
+                            acc.markov_transitions++;
+                        }
+                        prev_c = c;
+                        has_prev = true;
+                    }
+                }
+                uint32_t act = static_cast<uint32_t>(std::popcount(active_mask));
+                acc.block_active_hist[std::min<uint32_t>(act, 16)]++;
+            }
+        } else if (W == 4) {
             size_t blk_elems = out.block_size;
             size_t blk_bytes = blk_elems / 2;
             size_t n_blocks = (blk_bytes > 0) ? (scan_bytes / blk_bytes) : 0;
@@ -395,7 +455,44 @@ P5CouplingResult run_probe_p5(
         for (size_t p = 0; p < 65536; ++p) tot.pair16_hist[p] += a.pair16_hist[p];
     }
 
-    if (W == 4) {
+    if (W == 2) {
+        out.bimodal_effective_bpw = 2.0;
+        uint32_t active_glob = 0;
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (tot.nib_hist[c] == 0) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "0x%X", c);
+                out.dead_weight_codes.emplace_back(buf);
+            } else {
+                active_glob++;
+            }
+        }
+        if (active_glob <= 3 && tot.total_elems > 0) {
+            // 5 ternary trits packed into 1 byte (3^5 = 243 <= 256) -> 8 bits / 5 elems = 1.600 bpw!
+            out.bimodal_effective_bpw = 1.60;
+            out.bimodal_est_savings_bpw = 0.40;
+            // Symmetric ternary schemes ({0,1,2}, {0,2,3}, {1,2,3}) always peak at the 0 trit
+            tot.zero_elems = *std::max_element(tot.nib_hist, tot.nib_hist + 4);
+        }
+        if (tot.total_blocks > 0) {
+            double sum_act = 0.0;
+            uint64_t cum = 0;
+            bool got_p50 = false, got_p95 = false;
+            for (uint32_t k = 0; k <= 4; ++k) {
+                sum_act += static_cast<double>(k) * static_cast<double>(tot.block_active_hist[k]);
+                cum += tot.block_active_hist[k];
+                if (!got_p50 && cum * 2 >= tot.total_blocks) {
+                    out.active_symbols_per_block_p50 = k;
+                    got_p50 = true;
+                }
+                if (!got_p95 && cum * 100 >= tot.total_blocks * 95) {
+                    out.active_symbols_per_block_p95 = k;
+                    got_p95 = true;
+                }
+            }
+            out.active_symbols_per_block_mean = sum_act / static_cast<double>(tot.total_blocks);
+        }
+    } else if (W == 4) {
         for (uint32_t c = 0; c < 16; ++c) {
             if (tot.nib_hist[c] == 0) {
                 char buf[8];
@@ -443,13 +540,13 @@ P5CouplingResult run_probe_p5(
                 h16 -= p * std::log2(p);
             }
         }
-        double elems_per_u16 = (W == 4) ? 4.0 : 2.0;
+        double elems_per_u16 = (W == 2) ? 8.0 : ((W == 4) ? 4.0 : 2.0);
         out.joint_2byte_h_bpw = h16 / elems_per_u16;
     }
 
     // 1st-order Markov conditional entropy H(X_t | X_{t-1})
     if (tot.markov_transitions > 0) {
-        size_t max_sym = (W == 4) ? 16 : 256;
+        size_t max_sym = (W == 2) ? 4 : ((W == 4) ? 16 : 256);
         double inv_tot = 1.0 / static_cast<double>(tot.markov_transitions);
         double h1 = 0.0;
         for (size_t prev = 0; prev < max_sym; ++prev) {

@@ -268,6 +268,24 @@ def render_group_xray_block(
                 f"{dec_1t:4.1f}/{dec_nt:4.1f} GB/s | NetIO: {net_1t:4.2f}/{net_nt:4.2f} GB/s{tag}"
             )
 
+    p8 = probes.get("p8_quant_advisor")
+    if p8 and p8.get("is_floating_point"):
+        lines.append("")
+        lines.append("[P8 QUANTIZATION SUITABILITY & RCO SENSITIVITY]")
+        lines.append(
+            f"Incoherence mu: raw={p8['mu_raw_mean']:.2f} (max={p8['mu_raw_max']:.2f}) -> WHT64={p8['mu_wht64_mean']:.2f} "
+            f"({p8['hadamard_incoherence_gain']:.2f}x) | Kurtosis: raw={p8['kurtosis_raw_mean']:.2f} -> WHT64={p8['kurtosis_wht64_mean']:.2f}"
+        )
+        lines.append(
+            f"Channel spread: col_CV={p8['col_norm_cv']:.3f} (max/med={p8['col_max_over_median']:.2f}x) "
+            f"row_CV={p8['row_norm_cv']:.3f} | SVD: stable_rank={p8['stable_rank']:.1f}, top32={p8['svd_top32_energy_pct']:.1f}%"
+        )
+        lines.append(
+            f"2-bit SQNR (dB): RTN={p8['sqnr2_rtn_db']:.2f} | AWQ={p8['sqnr2_awq_db']:.2f} | "
+            f"GSQ={p8['sqnr2_gsq_db']:.2f} | STQ(WHT)={p8['sqnr2_stq_db']:.2f} | SVD32+GSQ={p8['sqnr2_svd32_db']:.2f} "
+            f"-> REC: {p8['recommended_method']}"
+        )
+
     if diagnosis:
         lines.append("")
         lines.append("[DIAGNOSIS]")

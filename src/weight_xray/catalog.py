@@ -56,6 +56,7 @@ GGML_TYPES: dict[int, tuple[str, int, int, str]] = {
     25: ("I16", 1, 2, "int16"),
     26: ("I32", 1, 4, "int32"),
     30: ("BF16", 1, 2, "bf16"),
+    35: ("TQ2_0", 256, 66, "gguf_tq2_0"),
     39: ("MXFP4", 32, 17, "gguf_mxfp4"),
 }
 
@@ -106,6 +107,10 @@ class TensorMeta:
 
     @property
     def num_logical_elements(self) -> int:
+        if self.logical_dtype.startswith("gguf_"):
+            return max(1, int(math.prod(self.shape))) if self.shape else max(1, self.byte_length)
+        if self.logical_dtype == "uint2":
+            return self.byte_length * 4
         if self.logical_dtype in ("fp4_e2m1", "int4", "uint4"):
             return self.byte_length * 2
         if self.logical_dtype in ("e8m0_u8", "uint8", "int8", "fp8_e4m3", "fp8_e5m2"):
@@ -361,7 +366,13 @@ def _infer_safetensors_logical_dtypes(
     """Maps raw safetensors headers + config.json to logical dtypes and binds QuantGroups."""
     quant_cfg = config.get("quantization") or config.get("quantization_config") or {}
     q_mode = str(quant_cfg.get("mode") or quant_cfg.get("quant_method") or "").lower()
-    q_bits = int(quant_cfg.get("bits", 0) or 0)
+    q_bits = int(
+        quant_cfg.get("bits")
+        or quant_cfg.get("weight_bits")
+        or quant_cfg.get("w_bit")
+        or quant_cfg.get("num_bits")
+        or (2 if q_mode in ("bitnet", "ternary") else 0)
+    )
     q_group_size = int(quant_cfg.get("group_size", 0) or 0)
 
     by_canon: dict[str, dict[str, Any]] = {}
@@ -423,7 +434,9 @@ def _infer_safetensors_logical_dtypes(
                         is_mxfp4 = True
                         block_size = ratio_bytes * 2
             elif comp == "weight" and has_scales:
-                if scale_ent and scale_ent["dtype"] in ("U8", "F8_E4M3", "FP8_E4M3") and not has_biases:
+                if q_bits == 2 and q_mode != "mxfp4":
+                    logical_dt = "uint2"
+                elif scale_ent and scale_ent["dtype"] in ("U8", "F8_E4M3", "FP8_E4M3") and not has_biases:
                     ratio_b = blen // max(1, scale_ent["byte_length"])
                     if ratio_b in (8, 16):
                         logical_dt = "fp4_e2m1"
@@ -441,9 +454,12 @@ def _infer_safetensors_logical_dtypes(
             else:
                 logical_dt = "uint8"
         elif raw_dt == "U32":
-            # MLX packs quantized weights into U32 words (little-endian identical byte stream to U8 nibbles)
+            # MLX packs quantized weights into U32 words (little-endian identical byte stream to U8 nibbles/crumbs)
             if comp == "weight" and has_scales:
-                if is_mxfp4 or (scale_ent and scale_ent["dtype"] == "U8" and not has_biases):
+                if q_bits == 2 and not is_mxfp4:
+                    logical_dt = "uint2"
+                    is_mlx_affine = True
+                elif is_mxfp4 or (scale_ent and scale_ent["dtype"] == "U8" and not has_biases):
                     logical_dt = "fp4_e2m1"
                     is_mxfp4 = True
                     block_size = 32
@@ -477,7 +493,12 @@ def _infer_safetensors_logical_dtypes(
             cols = shape[-1]
 
         # Adjust cols when multiple sub-byte/packed elements live inside each container element
-        if logical_dt in ("fp4_e2m1", "int4", "uint4"):
+        if logical_dt == "uint2":
+            if raw_dt == "U8":
+                cols *= 4
+            elif raw_dt == "U32":
+                cols *= 16
+        elif logical_dt in ("fp4_e2m1", "int4", "uint4"):
             if raw_dt == "U8":
                 cols *= 2
             elif raw_dt == "U32":
@@ -701,7 +722,10 @@ def _build_equivalence_groups(tensors: list[TensorMeta], block_size: int) -> lis
         elif comp == "biases":
             role = "quant_bias"
         elif comp == "weight" and (
-            ldt in ("fp4_e2m1", "int4", "uint4", "fp8_e4m3") or ldt.startswith("gguf_q") or ldt == "gguf_mxfp4"
+            ldt in ("uint2", "fp4_e2m1", "int4", "uint4", "fp8_e4m3")
+            or ldt.startswith("gguf_q")
+            or ldt.startswith("gguf_tq")
+            or ldt == "gguf_mxfp4"
         ):
             role = "quant_weight"
         elif comp == "weight":

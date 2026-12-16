@@ -87,6 +87,17 @@ def _prepare_native_descriptors(
                 s_bytes[b * 2 : b * 2 + 2] = raw[base : base + 2]
                 w_bytes[b * 32 : b * 32 + 32] = raw[base + 2 : base + 34]
             w_dt, s_dt = "int8", "fp16"
+        elif t.logical_dtype == "gguf_tq2_0":
+            # 66-byte block: 64B packed 2-bit trits (256 weights) + 2B fp16 scale
+            blk_sz = 66
+            n_blk = len(raw) // blk_sz
+            w_bytes = bytearray(n_blk * 64)
+            s_bytes = bytearray(n_blk * 2)
+            for b in range(n_blk):
+                base = b * blk_sz
+                w_bytes[b * 64 : b * 64 + 64] = raw[base : base + 64]
+                s_bytes[b * 2 : b * 2 + 2] = raw[base + 64 : base + 66]
+            w_dt, s_dt = "uint2", "fp16"
         else:
             # Generic fallback: analyze raw bytes as uint8
             weight_descs.append(
@@ -110,11 +121,16 @@ def _prepare_native_descriptors(
         wf.write_bytes(w_bytes)
         sf.write_bytes(s_bytes)
 
-        w_cols = max(32, t.cols)
-        w_elems = len(w_bytes) * 2 if w_dt in ("uint4", "fp4_e2m1") else len(w_bytes)
+        w_cols = max(256 if t.logical_dtype == "gguf_tq2_0" else 32, t.cols)
+        if w_dt == "uint2":
+            w_elems = len(w_bytes) * 4
+        elif w_dt in ("uint4", "fp4_e2m1"):
+            w_elems = len(w_bytes) * 2
+        else:
+            w_elems = len(w_bytes)
         w_rows = max(1, w_elems // w_cols)
 
-        s_cols = max(1, w_cols // 32)
+        s_cols = max(1, w_cols // (256 if t.logical_dtype == "gguf_tq2_0" else 32))
         s_elems = len(s_bytes) // (2 if s_dt == "fp16" else 1)
         s_rows = max(1, s_elems // s_cols)
 
@@ -205,7 +221,7 @@ def analyze_equivalence_group(
                 for t in sampled:
                     if t.coupled_weight_name and t.coupled_weight_name in catalog.tensor_by_name:
                         w_descs.append(tensor_meta_to_native_dict(catalog.tensor_by_name[t.coupled_weight_name]))
-        elif grp.role == "quant_weight" or grp.logical_dtype in ("fp4_e2m1", "uint4", "int4", "fp8_e4m3"):
+        elif grp.role == "quant_weight" or grp.logical_dtype in ("uint2", "fp4_e2m1", "uint4", "int4", "fp8_e4m3"):
             w_descs = primary_descs
             # Automatically find matching scale tensors if present
             for t in sampled:
@@ -236,11 +252,19 @@ def analyze_equivalence_group(
         probes_out["p6_consensus"] = dict(_wxray_core.run_p6(primary_descs, num_threads, True))
 
     if "P7" in enabled_probes:
-        # For P7 on GGUF, benchmark actual physical on-disk interleaved bytes
-        p7_descs = [tensor_meta_to_native_dict(t) for t in sampled] if grp.logical_dtype.startswith("gguf_") else primary_descs
+        # For P7 on GGUF, benchmark actual physical on-disk interleaved bytes (except TQ2_0 where de-interleaved 2-bit trits take trit_pack5/trit_huf0)
+        p7_descs = (
+            [tensor_meta_to_native_dict(t) for t in sampled]
+            if (grp.logical_dtype.startswith("gguf_") and grp.logical_dtype != "gguf_tq2_0")
+            else primary_descs
+        )
         chunks = p7_chunks or ["16k", "expert"]
         filters = p7_filters or ["raw", "field_split", "byte_shuffle", "bitshuffle", "col_xor"]
-        codecs = p7_codecs or ["lz4", "lzbitmap", "lzfse", "huf0", "turbopfor", "zstd1", "zstd3", "zstd19"]
+        codecs = list(p7_codecs) if p7_codecs else ["lz4", "lzbitmap", "lzfse", "huf0", "turbopfor", "zstd1", "zstd3", "zstd19"]
+        if grp.logical_dtype in ("uint2", "gguf_tq2_0"):
+            for tc in ("trit_pack5", "trit_huf0"):
+                if tc not in codecs:
+                    codecs.append(tc)
         dicts = p7_dicts or ["none", "layer_zdict", "consensus_prefix", "layer_shared_table"]
         max_eval = (1 * 1024 * 1024) if not full else (16 * 1024 * 1024)
         p7_res = [
@@ -257,11 +281,16 @@ def analyze_equivalence_group(
                 pareto.append(best_ratio)
         probes_out["p7_codec_pareto"] = pareto if pareto else p7_res[:8]
 
+    if "P8" in enabled_probes:
+        probes_out["p8_quant_advisor"] = dict(_wxray_core.run_p8(primary_descs, seed, num_threads, True))
+
     diagnosis = synthesize_group_diagnosis(grp.total_bytes, grp.logical_dtype, probes_out)
     return probes_out, diagnosis
 
 
 def _dtype_physical_bits(logical_dtype: str) -> float:
+    if logical_dtype in ("uint2", "gguf_tq2_0"):
+        return 2.0
     if logical_dtype in ("fp4_e2m1", "int4", "uint4", "gguf_q4_0", "gguf_mxfp4"):
         return 4.0
     if logical_dtype in ("bf16", "fp16", "int16", "uint16"):
@@ -310,6 +339,14 @@ def compute_group_footprint_estimates(grp: EquivalenceGroup, probes: dict[str, A
                     best_simd_bpw = bpw
                     simd_mech = f"{tf.get('tile', 'tiled')} {mlbl}"
 
+    p2 = probes.get("p2_support") or {}
+    # 1b. 2-bit ternary packing (5 trits/byte = 1.60 bpw, -20.0% RAM when <= 3 of 4 2-bit codes are active per tensor)
+    max_act_2b = int(p2.get("active_per_tensor_max") or p2.get("active_codepoints_global", 4)) if p2 else 4
+    if phys_bw == 2.0 and p2 and max_act_2b <= 3:
+        if 1.6005 < best_simd_bpw:
+            best_simd_bpw = 1.6005
+            simd_mech = "trit_pack5 (5 trits/byte LUT)"
+
     # 2. Bimodal 3b/4b block32 coding (strictly on 4-bit weight groups, never on 8-bit FP8 or scale groups)
     if phys_bw == 4.0 and p5:
         bm_bpw = float(p5.get("bimodal_effective_bpw", phys_bw))
@@ -335,14 +372,18 @@ def compute_group_footprint_estimates(grp: EquivalenceGroup, probes: dict[str, A
     if best_simd_bpw >= phys_bw * 0.99:
         best_simd_bpw = phys_bw
         simd_mech = "raw passthrough"
-    simd_after_bytes = min(raw_bytes, int(round(raw_bytes * (best_simd_bpw / max(1.0, phys_bw)))))
+
+    is_tq2 = grp.logical_dtype == "gguf_tq2_0"
+    w_share = (64.0 / 66.0) if is_tq2 else 1.0
+    s_share = (2.0 / 66.0) if is_tq2 else 0.0
+    simd_after_bytes = min(raw_bytes, int(round(raw_bytes * (s_share + w_share * (best_simd_bpw / max(1.0, phys_bw))))))
 
     # Fast off-the-shelf P7 codecs (excluding slow archival zstd12/19)
     fast_p7 = [r for r in p7 if str(r.get("codec")) not in ("zstd12", "zstd19", "zstd_long27")]
     if fast_p7:
         best_fast = max(fast_p7, key=lambda r: float(r["ratio"]))
         fast_ratio = max(1.0, float(best_fast["ratio"]))
-        fast_after_bytes = int(round(raw_bytes / fast_ratio))
+        fast_after_bytes = int(round(raw_bytes * (s_share + w_share / fast_ratio)))
         dict_s = "" if best_fast["dict"] == "none" else f"+{best_fast['dict']}"
         fast_mech = f"{best_fast['filter']}+{best_fast['codec']}{dict_s}" if fast_ratio > 1.01 else "raw passthrough"
     else:
@@ -353,14 +394,14 @@ def compute_group_footprint_estimates(grp: EquivalenceGroup, probes: dict[str, A
     ceil_bytes = min(simd_after_bytes, fast_after_bytes)
     if p7:
         max_r = max(1.0, max(float(r["ratio"]) for r in p7))
-        ceil_bytes = min(ceil_bytes, int(round(raw_bytes / max_r)))
+        ceil_bytes = min(ceil_bytes, int(round(raw_bytes * (s_share + w_share / max_r))))
     if p3:
         h0 = float(p3.get("global_h0_bpw", phys_bw))
         if phys_bw == 32.0 and p1.get("exponent_entropy_bits"):
             # p3 samples upper 16 BF16 bits on FP32; lower 16 mantissa bits carry ~16b
             h0 = min(32.0, h0 + 16.0)
         if 0.0 < h0 < phys_bw:
-            ceil_bytes = min(ceil_bytes, int(round(raw_bytes * (h0 / phys_bw))))
+            ceil_bytes = min(ceil_bytes, int(round(raw_bytes * (s_share + w_share * (h0 / phys_bw)))))
 
     return {
         "physical_bpw": phys_bw,

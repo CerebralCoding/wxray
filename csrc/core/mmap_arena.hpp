@@ -27,6 +27,7 @@ enum class LogicalDType : uint8_t {
     UINT16 = 12,
     INT32 = 13,
     UINT32 = 14,
+    UINT2_PACKED_U8 = 15,     // 4 2-bit values per uint8 (bits [1:0], [3:2], [5:4], [7:6])
 };
 
 struct TensorDescriptor {

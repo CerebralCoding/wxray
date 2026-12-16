@@ -28,6 +28,7 @@ def build_json_document(
         p5 = probes.get("p5_coupled_weights")
         p6 = probes.get("p6_consensus")
         p7 = probes.get("p7_codec_pareto")
+        p8 = probes.get("p8_quant_advisor")
 
         formatted_probes: dict[str, Any] = {}
         if p1 is not None:
@@ -109,6 +110,8 @@ def build_json_document(
                 "zero_density": round(float(p5["zero_density"]), 4),
                 "sparsity_2_4_rate": round(float(p5["sparsity_2_4_rate"]), 4),
                 "simd_32b_all_zero_rate": round(float(p5["simd_32b_all_zero_rate"]), 4),
+                "permutation_evaluated": bool(p5.get("permutation_evaluated", False)),
+                "permuted_col_delta_savings_bpw": round(float(p5.get("permuted_col_delta_savings_bpw", 0.0)), 4),
             }
         if p7 is not None:
             formatted_probes["p7_codec_pareto"] = [
@@ -130,6 +133,8 @@ def build_json_document(
                 }
                 for r in p7
             ]
+        if p8 is not None:
+            formatted_probes["p8_quant_advisor"] = p8
 
         grp_saved = max(int(fp["simd_saved_bytes"]), int(fp["fast_codec_saved_bytes"]))
         eq_list.append(

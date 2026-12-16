@@ -1,12 +1,12 @@
-# `wxray` — Inference-Viable Lossless Weight Analysis, Codec Tomography & Kernel Synthesis Engine
+# `wxray` — Inference-Viable Lossless Weight Analysis, High-Compression Quantization Advisor & Kernel Synthesis Engine
 
-`wxray` profiles neural network checkpoints (`.safetensors`, MLX quantized directories, and `.gguf`) for **GPU- and SIMD-viable lossless weight compression**, benchmarks multi-chunk pre-filters and off-the-shelf codecs against real hardware memory/SSD bandwidth, simulates bit-exact framing and worst-case outlier bounds, and verifies custom **ARM64 NEON** and **Apple Metal** unpack kernels.
+`wxray` profiles neural network checkpoints (`.safetensors`, MLX quantized directories, and `.gguf`) for **GPU- and SIMD-viable lossless weight compression**, diagnoses **per-layer high-compression quantization physics (`STQ`, `GSQ`, `AWQ`/`GPTQ`, `SVDQuant`)**, solves **data-free `RCO` mixed-precision bit allocations for target hardware RAM budgets (`wxray advise`)**, benchmarks multi-chunk pre-filters and codecs against real SSD/DRAM bandwidth, and verifies custom **ARM64 NEON** and **Apple Metal** unpack kernels.
 
 Most compression reports quote ratios on isolated tensor slices without answering what actually matters for local and server inference:
-1. **Whole-Model Required RAM (`BEFORE -> AFTER`):** How many gigabytes of total model RAM/VRAM or SSD footprint are saved across the *entire* checkpoint—without changing a single bit of model precision?
-2. **Inference Viability (`GB/s` & `SIMD/GPU` Branchlessness):** Can the compressed representation be unpacked on-the-fly faster than NVMe SSD streaming (`7–14 GB/s`) or fused into CPU/GPU memory movement (`20–150+ GB/s`) without warp divergence or dynamic allocation?
+1. **Whole-Model Required RAM (`BEFORE -> AFTER`):** How many gigabytes of total model RAM/VRAM or SSD footprint are saved across the *entire* checkpoint—first with **zero precision loss**, and then across target device RAM tiers (`48 GB`, `32 GB`, `24 GB`, `16 GB`, `12 GB`) including KV-cache headroom?
+2. **Inference Viability (`GB/s` & `SIMD/GPU` Branchlessness):** Can lossless representations unpack faster than NVMe SSD streaming (`7–14 GB/s`) or fuse into CPU/GPU memory movement (`20–150+ GB/s`), and where can lossy layers skip runtime Walsh-Hadamard transforms (`GSQ` scalar) vs. requiring `STQ` Hadamard+Trellis, `AWQ` channel scaling, or `SVDQuant` low-rank branches?
 
-Every `wxray scan`, `sim`, and `verify-kernel` report leads with **`[WHOLE-MODEL REQUIRED RAM SUMMARY (BEFORE -> AFTER)]`** and verifies **100% bit-exact SHA-256 parity**.
+Every `wxray scan`, `advise`, `sim`, and `verify-kernel` report leads with **`BEFORE -> AFTER` whole-model required RAM**, and every lossless pipeline verifies **100% bit-exact SHA-256 parity**.
 
 ---
 
@@ -41,9 +41,25 @@ Verified through all 4 hardware gates (Clang ASM X-Ray, fork-isolated `PROT_NONE
    * In pretrained `BF16` weights (`Qwen3.8-27B`, `Gemma-4`), ~60,000 of the 65,536 16-bit codepoints are completely unused.
    * The 1 sign + 7 mantissa bits behave like near-uniform noise (`~7.97 bits`), so raw byte-oriented LZ4/Zstd on interleaved `BF16` bytes achieves `1.00x` (`0%` savings).
    * However, the **8-bit `BF16` exponent (`bits[14:7]`)** spans two byte boundaries in little-endian memory and carries only **`2.55–2.67 bits` of Shannon entropy**. Bit-shifting out the 8-bit exponent (`field_split` + dual-plane `huf0` or `bf16_exponent_split` + planar 3-bit NEON/Metal LUT) shrinks full-resolution `BF16` models by **30–35% losslessly**.
-2. **Already-Quantized Checkpoints (`~9–22%` Additional Whole-Model Lossless RAM Savings):**
-   * Standard affine `4-bit` quantized weights (`uint4`, `group_size=64`) carry `~3.71 / 4.00 bpw` of entropy (`< 7%` lossless headroom on the 4-bit nibbles themselves), whereas `MXFP4` power-of-two `E8M0` scales often crush 32-element `FP4 E2M1` blocks into inner magnitude bins (`bimodal_fp4_block32` saves `15–22%` on crushed 4-bit blocks).
+2. **Already-Quantized & 2-Bit Ternary Checkpoints (`~9–25%+` Additional Whole-Model Lossless RAM Savings):**
+   * **2-Bit Ternary (`uint2` in MLX/BitNet `.safetensors` & `TQ2_0` in `.gguf`):** Ternary `{-1, 0, +1}` models packed 4-per-byte in 2-bit crumbs leave 1 of 4 codepoints completely dead (`25%` wasted state space). `wxray` automatically detects `<= 3` active 2-bit codepoints per tensor and packs 5 trits into 1 base-243 byte (`3^5 = 243 <= 256` via `trit_pack5`), shrinking ternary weights by **`20.0%` losslessly (`2.00 -> 1.60 bpw`)** with a branchless 256-entry `uint16_t` LUT unpack—and **`25%+`** with `trit_huf0` on sparse ternary (`~60%` zeros).
+   * **4-Bit (`MXFP4` / `NVFP4` / Affine `U32`):** Standard affine `4-bit` quantized weights (`uint4`, `group_size=64`) carry `~3.71 / 4.00 bpw` of entropy (`< 7%` lossless headroom on the 4-bit nibbles themselves), whereas `MXFP4` power-of-two `E8M0` scales often crush 32-element `FP4 E2M1` blocks into inner magnitude bins (`bimodal_fp4_block32` saves `15–22%` on crushed 4-bit blocks).
    * Even when 4-bit weights are near-uniform, `wxray` uncovers gigabytes of lossless savings in the **20–30% of "quantized" checkpoints still stored in `BF16` or `FP8`** (`embed_tokens`, `lm_head`, linear-attention projections, `BF16` scales/biases with `0.82–0.95b` exponent entropy, and `FP8`/`E8M0` block scales with 212/256 dead codes).
+
+---
+
+## High-Compression Quantization Physics & RCO Target-RAM Advisor (`wxray advise`)
+
+Why does full-resolution `BF16` lossless compression stop near `~10.6 bpw` (`-33.6%`)? Even after stripping the sign bit, subtracting per-column modes, permuting columns, and evaluating 2-tuple joint entropies, Gaussian weight zero-crossings carry `~2.54 bits` of intrinsic dyadic exponent entropy plus `8.00 bits` of sign+mantissa noise (`~10.52 bpw` Shannon floor). Going from `37 GB` down to a `24 GB`, `16 GB`, or `12 GB` device requires lossy quantization—but **different tensor groups inside the same model obey radically different quantization physics**.
+
+Probe **`P8`** (`wxray inspect --probes P1,P8`) and **`wxray advise`** run a fast, data-free battery inspired by **STQ** (Hadamard incoherence + trellis coding), **RCO + GSQ** (ISTA DASLab Riemannian/Lagrangian global bit allocation + non-uniform scalar grids), **AWQ / GPTQ** (input-channel norm asymmetry), and **SVDQuant** (Marchenko-Pastur debiased randomized rank-32 subspace sketch):
+
+* **`Qwen/Qwen3.8-27B` (`55.56 GB` `BF16` $\rightarrow$ `16.00 GB` Device RAM w/ `2.50 GB` KV Reserve = `13.50 GB` Weights, `3.89 bpw`, `~15.7 dB` SQNR):**
+  * **Interior MLPs (`59.7%` of model, `33.16 GB`):** Already incoherent/Gaussian (`kurtosis = 3.30`, `2b GSQ = 9.3 dB` vs. `STQ = 9.4 dB`). Assigned **`GSQ-3b` (`6.73 GB`, `3.25 bpw`)**—skipping runtime Walsh-Hadamard transforms across 60% of the model with `< 0.15 dB` difference.
+  * **Heavy-Tailed Outliers (`embed_tokens` `kurtosis = 35.6 -> 3.6` post-WHT, `linear_attn.out_proj` `kurtosis = 5.72`, `visual fc2` `kurtosis = 5.40`):** Plain 2-bit RTN collapses to `0.5 dB` on `embed_tokens` while `STQ` recovers `9.5 dB` (`+9.0 dB` gain). Assigned **`STQ-3b` (`508.6 MB`)** and **`SpinQuant/EXL3-4b` (`768.7 MB`)**.
+  * **Channel-Asymmetric & Boundary Layers (`lm_head` `col_max/med = 3.21x`, `q_proj` `2.31x`, `linear_attn.in_proj_qkv` + `L0/L62/L63`):** Assigned **`AWQ / GPTQ-actorder 4-bit`** and **`6-bit Q6_K`** protection.
+* **`thinkingmachines/Inkling-2-Mini` (`19.53 GB` Mixed `NVFP4`/`MXFP8`/`BF16` $\rightarrow$ `16.00 GB` Target, `4.85 bpw`, `~44.5 dB` SQNR):**
+  * `100% Lossless` already reaches **`16.70 GB`** (`-14.5%`). To fit strictly inside **`16.00 GB`**, `wxray advise` keeps 100% of `NVFP4` and `MXFP8` MoE experts + `huf0` scales **bit-exact lossless**, protects the **3x-looped recurrent Layers `6–17`** `BF16` attention projections (`sens = 6.6x–8.3x`) and `unembed` (`kurtosis = 7.16`) at **`8-bit`**, and places `embed` (`kurtosis = 3.25`) at **`6-bit`**.
 
 ---
 
@@ -65,7 +81,7 @@ uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python -e ".[dev,proposals]"
 ```
 
-Run the test suite (`77` unit, round-trip, regression, and NEON/Metal harness tests):
+Run the test suite (`81` unit, round-trip, adversarial regression, and NEON/Metal harness tests):
 
 ```bash
 .venv/bin/pytest -q
@@ -74,9 +90,9 @@ Run the test suite (`77` unit, round-trip, regression, and NEON/Metal harness te
 
 ---
 
-## 4-Step CLI Workflow
+## 5-Step CLI Workflow
 
-### 1. Global Checkpoint Triage (`wxray scan`)
+### 1. Global Lossless Checkpoint Triage (`wxray scan`)
 Zero-copy `mmap` + `POSIX_MADV_DONTNEED` 16 KB page eviction scans 55+ GB multi-shard checkpoints in `< 30s` (`--sample`) under `< 2 GB` resident RAM, ranking every tensor equivalence group by lossless byte savings:
 
 ```bash
@@ -87,18 +103,30 @@ wxray scan /path/to/model --sample -f xray -o scan.xray.md
 wxray scan /path/to/model --full -f json -o scan.json
 ```
 
-### 2. Deep Statistical Probes & 4D Codec Tomography (`wxray inspect` & `wxray codecs`)
-* **Probes `P1–P6` (`wxray inspect`):**
-  * `P1`: Bitplane bias $P(b_k=1)$, mutual information $I(b_i; b_j)$, run lengths, and IEEE `sign` / `exponent` / `mantissa` field entropies.
-  * `P2`: Active codebook support (`p50`/`p99`/`max`), dead codepoints, unused `-0.0` (`0x8` in `FP4 E2M1`), and `128B` / `16KB` VM page alignment slack.
-  * `P3`: Fixed-stride $k$-bit LUT (`1b..4b`) out-of-band vs. in-band sentinel escape curves and `SIMD32` warp divergence rates.
-  * `P4`: 2D spatial/channel conditioning (`-RowMode`, `-ColMode`, rank-1 residual, zigzag deltas) and tiled Patched Frame-of-Reference (`FoR` / `PFOR`).
-  * `P5`: Scale-coupled `FP4 E2M1` / `UINT4` block analysis ($H(W|S)$, scale-crushed blocks, bimodal 3b/4b coding, 2:4 sparsity).
-  * `P6`: Cross-expert MoE consensus (`LayerColMode`, 2D median expert, sibling `gate`/`up` coupling, and depth `ANOMALY_LAYERS`).
-* **Probe `P7` (`wxray codecs`):** 4D `ChunkSize` (`4k`, `16k`, `expert`, `layer`) $\times$ `SIMD Pre-Filter` (`raw`, `field_split`, `byte_shuffle`, `bitshuffle`, `col_xor`, `col_delta`) $\times$ `Codec` (`lz4`, `lzbitmap`, `lzfse`, dual-plane `huf0`, clean-room NEON `turbopfor`, `zstd1..19`) $\times$ `Shared Context` (`none`, `layer_zdict`, `consensus_prefix`, `layer_shared_table`), reporting 1-thread and 4-thread `NetIO GB/s` against SSD bandwidth:
+### 2. Quantization Suitability & RCO Target-RAM Budget Planner (`wxray advise`)
+Profiles every equivalence group (splitting boundary `L0`/`L_max`, recurrent/looped layers, and interior bands) with lossless codecs + Probe `P8` (`STQ` Hadamard incoherence, `GSQ` Lloyd-Max grids, `AWQ` column scaling, `SVDQuant` Marchenko-Pastur debiased rank-32 sketch) and solves the global Pareto-optimal mixed-precision `BEFORE -> AFTER` RAM plan:
 
 ```bash
-wxray inspect /path/to/model -m "layers.*.mlp.*" --probes P1,P2,P3,P4,P5,P6
+# Plan mixed lossless + STQ/GSQ/AWQ/Q6 allocation for a 16 GB device reserving 2.5 GB for KV cache:
+wxray advise /path/to/model --target-ram-gb 16 --kv-reserve-gb 2.5
+
+# Emit full machine-readable RCO ladder & per-group P8 physics JSON:
+wxray advise /path/to/model --target-ram-gb 24 -f json -o advise.json
+```
+
+### 3. Deep Statistical Probes & 4D Codec Tomography (`wxray inspect` & `wxray codecs`)
+* **Probes `P1–P6` & `P8` (`wxray inspect`):**
+  * `P1`: Bitplane bias $P(b_k=1)$, mutual information $I(b_i; b_j)$, run lengths, and IEEE `sign` / `exponent` / `mantissa` field entropies.
+  * `P2`: Active codebook support (`p50`/`p99`/`max`), dead codepoints, unused `-0.0` (`0x8` in `FP4 E2M1`, 4th state in `uint2`), and `128B` / `16KB` VM page alignment slack.
+  * `P3`: Fixed-stride $k$-bit LUT (`1b..4b`) out-of-band vs. in-band sentinel escape curves and `SIMD32` warp divergence rates.
+  * `P4`: 2D spatial/channel conditioning (`-RowMode`, `-ColMode`, rank-1 residual, zigzag deltas) and tiled Patched Frame-of-Reference (`FoR` / `PFOR`).
+  * `P5`: Scale-coupled `FP4 E2M1` / `UINT4` / `UINT2` block analysis ($H(W|S)$, scale-crushed blocks, bimodal 3b/4b coding, 2-bit ternary detection, `--allow-permutations` scale column sorting).
+  * `P6`: Cross-expert MoE consensus (`LayerColMode`, 2D median expert, sibling `gate`/`up` coupling, and depth `ANOMALY_LAYERS`).
+  * `P8`: Floating-point quantization suitability ($\mu_{\text{raw}} \to \mu_{\text{WHT64}}$, kurtosis $\kappa_{\text{raw}} \to \kappa_{\text{WHT64}}$, channel norm asymmetry, Marchenko-Pastur debiased stable rank & top-32 singular energy, and empirical 2b/3b/4b `RTN` / `AWQ` / `GSQ` / `STQ` / `SVD32` SQNRs).
+* **Probe `P7` (`wxray codecs`):** 4D `ChunkSize` (`4k`, `16k`, `expert`, `layer`) $\times$ `SIMD Pre-Filter` (`raw`, `field_split`, `byte_shuffle`, `bitshuffle`, `col_xor`, `col_delta`) $\times$ `Codec` (`lz4`, `lzbitmap`, `lzfse`, dual-plane `huf0`, `trit_pack5`, `trit_huf0`, clean-room NEON `turbopfor`, `zstd1..19`) $\times$ `Shared Context` (`none`, `layer_zdict`, `consensus_prefix`, `layer_shared_table`), reporting 1-thread and 4-thread `NetIO GB/s` against SSD bandwidth:
+
+```bash
+wxray inspect /path/to/model -m "layers.*.mlp.*" --probes P1,P2,P3,P4,P5,P6,P8 --allow-permutations
 wxray codecs /path/to/model -m "layers.*.mlp.*" \
   --chunks 16k,expert \
   --filters raw,field_split,bitshuffle,col_xor \
@@ -106,14 +134,15 @@ wxray codecs /path/to/model -m "layers.*.mlp.*" \
   --disk-bw-gbps 7.5
 ```
 
-### 3. Bit-Exact Framing & Static Sidecar Simulation (`wxray sim`)
+### 4. Bit-Exact Framing & Static Sidecar Simulation (`wxray sim`)
 Simulates declarative JSON compression pipelines (see [.agents/skills/wxray/examples/](.agents/skills/wxray/examples/)) across every tensor to verify alignment padding, worst-expert static escape buffer high-water marks, whole-model `BEFORE -> AFTER` RAM, and full SHA-256 round-trip parity before writing kernel code:
 
 ```bash
 wxray sim /path/to/bf16_model .agents/skills/wxray/examples/bf16_full_res_exponent_lut3.json --full --verify-sha256
+wxray sim /path/to/ternary_model .agents/skills/wxray/examples/ternary_2bit_trit_pack5.json --full --verify-sha256
 ```
 
-### 4. 4-Stage Hardware Kernel Verifier & Synthesis (`wxray verify-kernel` & `wxray optimize-engine`)
+### 5. 4-Stage Hardware Kernel Verifier & Synthesis (`wxray verify-kernel` & `wxray optimize-engine`)
 Compiles and verifies custom C++20/ARM64 NEON (`.cpp`) and Apple Metal (`.metal`) unpack kernels through four strict hardware gates:
 1. **Stage 1 (Static ASM / Metal AIR X-Ray):** Compiles with `clang++ -O3 -mcpu=native` / `xcrun metal` and inspects vector instructions (`tbl`, `ld1`, `bsl`), stack spills, and loop branches.
 2. **Stage 2 (Adversarial `PROT_NONE` Guard-Page Parity):** Fork-isolates execution and places both `packed_in` (read-only) and `raw_out` flush against `PROT_NONE` VM guard pages on worst-case outlier tensors to catch 1-byte SIMD tail overruns immediately.
@@ -135,10 +164,10 @@ wxray verify-kernel /path/to/bf16_model \
 
 * [`csrc/`](csrc/) — Native C++20 / ARM64 NEON / Objective-C++ Metal core (`_wxray_core`):
   * [`csrc/core/`](csrc/core/) — Zero-copy `MmapArena` with `POSIX_MADV_DONTNEED`, P-core `QoS` thread pool, streaming SHA-256.
-  * [`csrc/probes/`](csrc/probes/) — Vectorized probes `P1–P6` and `P7` multi-chunk pre-filter/codec engine (including dual-plane `huf0` and clean-room BSD/MIT `p4_neon`).
-  * [`csrc/sim/`](csrc/sim/) — Bit-exact framing, `bf16_exponent_split` / `fp32_exponent_split`, `lut_oob`, `bimodal_fp4_block32`, and `pfor_tiled` simulator.
+  * [`csrc/probes/`](csrc/probes/) — Vectorized probes `P1–P6`, `P7` multi-chunk pre-filter/codec engine (including dual-plane `huf0`, `trit_pack5`/`trit_huf0`, and clean-room BSD/MIT `p4_neon`), and `P8` quantization suitability engine (`STQ`, `GSQ`, `AWQ`, `SVDQuant`).
+  * [`csrc/sim/`](csrc/sim/) — Bit-exact framing, `bf16_exponent_split` / `fp32_exponent_split`, `lut_oob`, `bimodal_fp4_block32`, `trit_pack5`, and `pfor_tiled` simulator.
   * [`csrc/harness/`](csrc/harness/) — Fork-isolated `PROT_NONE` ARM64 NEON and Apple Metal compute verification & benchmarking runners.
-* [`src/weight_xray/`](src/weight_xray/) — Multi-format catalog reader (`.safetensors`, MLX, `.gguf`), diagnostics heuristics, token-budgeted X-Ray & JSON renderers, CLI, and multi-turn `optimize-engine`.
+* [`src/weight_xray/`](src/weight_xray/) — Multi-format catalog reader (`.safetensors`, MLX, `.gguf`), RCO target-RAM mixed-precision advisor (`advisor.py`), diagnostics heuristics, token-budgeted X-Ray & JSON renderers, CLI, and multi-turn `optimize-engine`.
 * [`.agents/skills/wxray/`](.agents/skills/wxray/) — Turnkey agent skill (`SKILL.md`, DSL/ABI reference, triage script, and ready-to-run JSON + NEON C++ examples).
 * [`weight_xray_specification.md`](weight_xray_specification.md) — Complete mathematical and systems architecture specification.
 * [`tests/`](tests/) — End-to-end automated test suite across `.safetensors`, MLX `U32` quantized checkpoints, `.gguf` blocks, simulator pipelines, and NEON/Metal hardware verification.

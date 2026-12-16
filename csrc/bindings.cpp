@@ -8,6 +8,7 @@
 #include "core/thread_pool.hpp"
 #include "harness/harness.hpp"
 #include "probes/p7_codecs.hpp"
+#include "probes/p8_quant_advisor.hpp"
 #include "probes/probes.hpp"
 #include "sim/sim_engine.hpp"
 
@@ -324,6 +325,51 @@ NB_MODULE(_wxray_core, m) {
         "disk_bw_gbps"_a = 7.5,
         "multi_threads"_a = 4,
         "max_eval_bytes"_a = 16ULL * 1024 * 1024);
+
+    m.def(
+        "run_p8",
+        [](const nb::list& tensors, uint64_t seed, size_t num_threads, bool evict_pages) {
+            auto tds = wxray::list_to_tensor_descs(tensors);
+            wxray::P8QuantAdvisorResult res;
+            {
+                nb::gil_scoped_release release;
+                res = wxray::run_probe_p8(tds, seed, num_threads, evict_pages);
+            }
+            nb::dict d;
+            d["is_floating_point"] = res.is_floating_point;
+            d["evaluated_tensors"] = res.evaluated_tensors;
+            d["evaluated_elements"] = res.evaluated_elements;
+            d["non_finite_count"] = res.non_finite_count;
+            d["rms_mean"] = res.rms_mean;
+            d["mu_raw_mean"] = res.mu_raw_mean;
+            d["mu_raw_max"] = res.mu_raw_max;
+            d["mu_wht64_mean"] = res.mu_wht64_mean;
+            d["mu_wht64_max"] = res.mu_wht64_max;
+            d["kurtosis_raw_mean"] = res.kurtosis_raw_mean;
+            d["kurtosis_raw_max"] = res.kurtosis_raw_max;
+            d["kurtosis_wht64_mean"] = res.kurtosis_wht64_mean;
+            d["hadamard_incoherence_gain"] = res.hadamard_incoherence_gain;
+            d["col_norm_cv"] = res.col_norm_cv;
+            d["row_norm_cv"] = res.row_norm_cv;
+            d["col_max_over_median"] = res.col_max_over_median;
+            d["row_max_over_median"] = res.row_max_over_median;
+            d["stable_rank"] = res.stable_rank;
+            d["svd_top32_energy_pct"] = res.svd_top32_energy_pct;
+            d["sqnr2_rtn_db"] = res.sqnr2_rtn_db;
+            d["sqnr2_awq_db"] = res.sqnr2_awq_db;
+            d["sqnr2_gsq_db"] = res.sqnr2_gsq_db;
+            d["sqnr2_stq_db"] = res.sqnr2_stq_db;
+            d["sqnr2_svd32_db"] = res.sqnr2_svd32_db;
+            d["sqnr3_rtn_db"] = res.sqnr3_rtn_db;
+            d["sqnr3_gsq_db"] = res.sqnr3_gsq_db;
+            d["sqnr3_stq_db"] = res.sqnr3_stq_db;
+            d["sqnr4_rtn_db"] = res.sqnr4_rtn_db;
+            d["sqnr4_gsq_db"] = res.sqnr4_gsq_db;
+            d["recommended_method"] = res.recommended_method;
+            d["rationale"] = res.rationale;
+            return d;
+        },
+        "tensors"_a, "seed"_a = 1017, "num_threads"_a = 0, "evict_pages"_a = true);
 
     m.def(
         "run_sim",

@@ -86,7 +86,7 @@ def cmd_scan(
 def cmd_inspect(
     checkpoint_path: Path = typer.Argument(..., help="Path to checkpoint"),
     match: str | None = typer.Option(None, "--match", "-m", help="Glob/brace pattern (model. prefix optional)"),
-    probes: str = typer.Option("P1,P2,P3,P4,P5,P6", "--probes", "-p", help="Comma-separated probes (P1..P7)"),
+    probes: str = typer.Option("P1,P2,P3,P4,P5,P6", "--probes", "-p", help="Comma-separated probes (P1..P8)"),
     couple_weights: str | None = typer.Option(
         None, "--couple-weights", help="Explicit weight pattern to couple with scale tensors for P5"
     ),
@@ -343,6 +343,52 @@ def cmd_optimize_engine(
     typer.echo(json.dumps(summary, indent=2))
     if not summary.get("any_objective_met", False) and summary.get("verified_candidates", 0) == 0:
         raise typer.Exit(code=1)
+
+
+@app.command("advise")
+def cmd_advise(
+    checkpoint_path: Path = typer.Argument(..., help="Path to .safetensors, shard dir, MLX dir, or .gguf"),
+    target_ram_gb: float | None = typer.Option(
+        None,
+        "--target-ram-gb",
+        "-t",
+        help="Target device RAM budget in GB (solves RCO mixed-precision allocation to fit)",
+    ),
+    kv_reserve_gb: float = typer.Option(
+        0.0,
+        "--kv-reserve-gb",
+        help="GB of RAM inside target-ram-gb to reserve for KV cache & runtime activations",
+    ),
+    full: bool = typer.Option(False, "--full", help="Full sweep instead of fast stratified sample"),
+    seed: int = typer.Option(1017, "--seed", help="Deterministic sampling seed"),
+    fmt: str = typer.Option("xray", "--format", "-f", help="Output format: xray | json"),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Optional file path to save output"),
+    max_units: int = typer.Option(16, "--max-units", help="Max allocation groups shown in xray digest"),
+    threads: int = typer.Option(0, "--threads", help="Worker thread count (0 = auto P-cores)"),
+) -> None:
+    """High-compression quantization suitability (STQ/GSQ/AWQ/SVDQuant) & RCO target-RAM budget planner."""
+    import math
+
+    from weight_xray.advisor import render_advisor_xray, run_checkpoint_advisor
+
+    if target_ram_gb is not None and (not math.isfinite(target_ram_gb) or target_ram_gb <= 0.0):
+        raise typer.BadParameter(f"--target-ram-gb must be finite and > 0, got {target_ram_gb!r}")
+    if not math.isfinite(kv_reserve_gb) or kv_reserve_gb < 0.0:
+        raise typer.BadParameter(f"--kv-reserve-gb must be finite and >= 0, got {kv_reserve_gb!r}")
+
+    catalog = load_checkpoint_catalog(checkpoint_path)
+    rep = run_checkpoint_advisor(
+        catalog,
+        target_ram_gb=target_ram_gb,
+        kv_reserve_gb=kv_reserve_gb,
+        full=full,
+        seed=seed,
+        num_threads=threads,
+    )
+    if fmt.lower() == "json":
+        _emit_output(render_json_string(rep), output)
+    else:
+        _emit_output(render_advisor_xray(rep, max_units=max_units), output)
 
 
 def app_main() -> None:

@@ -38,6 +38,7 @@ set(WXRAY_SOURCES
     csrc/probes/p5_coupling.cpp
     csrc/probes/p6_consensus.cpp
     csrc/probes/p7_codecs.cpp
+    csrc/probes/p8_quant_advisor.cpp
     csrc/sim/sim_engine.cpp
     csrc/harness/neon_runner.cpp
 )

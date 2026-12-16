@@ -467,6 +467,108 @@ std::vector<uint8_t> decode_pfor_tiled(const EncodedTensorPacket& pkt, size_t N,
     return out;
 }
 
+EncodedTensorPacket encode_trit_pack5(const uint8_t* src, size_t len) {
+    EncodedTensorPacket pkt{};
+    pkt.codec_kind = 5;
+    if (len < 20) {
+        pkt.header = {0};
+        pkt.primary.assign(src, src + len);
+        return pkt;
+    }
+
+    uint32_t mask4 = 0;
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t b = src[i];
+        mask4 |= (1U << (b & 3U)) | (1U << ((b >> 2) & 3U)) | (1U << ((b >> 4) & 3U)) | (1U << ((b >> 6) & 3U));
+        if (mask4 == 0x0FU) break;
+    }
+    if (std::popcount(mask4) > 3) {
+        pkt.header = {0};
+        pkt.primary.assign(src, src + len);
+        return pkt;
+    }
+
+    uint8_t sym_lut[3] = {0, 0, 0};
+    uint8_t code_to_trit[4] = {0, 0, 0, 0};
+    uint8_t n_act = 0;
+    for (uint8_t c = 0; c < 4; ++c) {
+        if ((mask4 >> c) & 1U) {
+            sym_lut[n_act] = c;
+            code_to_trit[c] = n_act;
+            n_act++;
+        }
+    }
+
+    size_t n_grp5 = len / 5;
+    size_t rem = len - n_grp5 * 5;
+    pkt.header = {1, sym_lut[0], sym_lut[1], sym_lut[2]};
+    pkt.primary.resize(n_grp5 * 4 + rem);
+    for (size_t g = 0; g < n_grp5; ++g) {
+        const uint8_t* sp = src + g * 5;
+        uint64_t raw40 = static_cast<uint64_t>(sp[0]) |
+                         (static_cast<uint64_t>(sp[1]) << 8) |
+                         (static_cast<uint64_t>(sp[2]) << 16) |
+                         (static_cast<uint64_t>(sp[3]) << 24) |
+                         (static_cast<uint64_t>(sp[4]) << 32);
+        uint8_t* dp = pkt.primary.data() + g * 4;
+        for (size_t k = 0; k < 4; ++k) {
+            uint64_t sub10 = (raw40 >> (10 * k)) & 0x3FFULL;
+            uint8_t t0 = code_to_trit[sub10 & 3U];
+            uint8_t t1 = code_to_trit[(sub10 >> 2) & 3U];
+            uint8_t t2 = code_to_trit[(sub10 >> 4) & 3U];
+            uint8_t t3 = code_to_trit[(sub10 >> 6) & 3U];
+            uint8_t t4 = code_to_trit[(sub10 >> 8) & 3U];
+            dp[k] = static_cast<uint8_t>(t0 + 3U * t1 + 9U * t2 + 27U * t3 + 81U * t4);
+        }
+    }
+    if (rem > 0) {
+        std::memcpy(pkt.primary.data() + n_grp5 * 4, src + n_grp5 * 5, rem);
+    }
+    return pkt;
+}
+
+std::vector<uint8_t> decode_trit_pack5(const EncodedTensorPacket& pkt, size_t byte_len) {
+    if (pkt.header.empty() || pkt.header[0] == 0) {
+        return pkt.primary;
+    }
+    size_t n_grp5 = byte_len / 5;
+    size_t rem = byte_len - n_grp5 * 5;
+    if (pkt.header.size() < 4 || pkt.primary.size() < n_grp5 * 4 + rem) {
+        return std::vector<uint8_t>(byte_len, 0);
+    }
+    uint16_t syms[3] = {
+        static_cast<uint16_t>(pkt.header[1] & 3U),
+        static_cast<uint16_t>(pkt.header[2] & 3U),
+        static_cast<uint16_t>(pkt.header[3] & 3U),
+    };
+    uint16_t lut10[256] = {0};
+    for (uint32_t c = 0; c < 243; ++c) {
+        uint32_t t0 = c % 3U;
+        uint32_t t1 = (c / 3U) % 3U;
+        uint32_t t2 = (c / 9U) % 3U;
+        uint32_t t3 = (c / 27U) % 3U;
+        uint32_t t4 = (c / 81U) % 3U;
+        lut10[c] = static_cast<uint16_t>(
+            syms[t0] | (syms[t1] << 2) | (syms[t2] << 4) | (syms[t3] << 6) | (syms[t4] << 8));
+    }
+
+    std::vector<uint8_t> out(byte_len, 0);
+    for (size_t g = 0; g < n_grp5; ++g) {
+        const uint8_t* sp = pkt.primary.data() + g * 4;
+        uint64_t out40 = static_cast<uint64_t>(lut10[sp[0]]) |
+                         (static_cast<uint64_t>(lut10[sp[1]]) << 10) |
+                         (static_cast<uint64_t>(lut10[sp[2]]) << 20) |
+                         (static_cast<uint64_t>(lut10[sp[3]]) << 30);
+        uint32_t lo32 = static_cast<uint32_t>(out40 & 0xFFFFFFFFULL);
+        std::memcpy(out.data() + g * 5, &lo32, 4);
+        out[g * 5 + 4] = static_cast<uint8_t>(out40 >> 32);
+    }
+    if (rem > 0) {
+        std::memcpy(out.data() + n_grp5 * 5, pkt.primary.data() + n_grp5 * 4, rem);
+    }
+    return out;
+}
+
 }  // namespace
 
 SimReport run_pipeline_simulation(
@@ -505,7 +607,8 @@ SimReport run_pipeline_simulation(
             size_t raw_blen = grp[0]->byte_length;
             size_t stream_len = pipe_bf16_split ? (raw_blen / 2) : (pipe_fp32_split ? (raw_blen / 4) : raw_blen);
             if (!pipe_bf16_split && !pipe_fp32_split) {
-                if (elem_W == 4) cols = std::max<size_t>(1, cols / 2);
+                if (elem_W == 2) cols = std::max<size_t>(1, cols / 4);
+                else if (elem_W == 4) cols = std::max<size_t>(1, cols / 2);
                 else if (elem_W > 8) cols = std::max<size_t>(1, (cols * elem_W) / 8);
             }
 
@@ -630,7 +733,8 @@ SimReport run_pipeline_simulation(
     uint32_t align_boundary = 1;
     std::vector<const SimStageSpec*> pre_stages;
     for (const auto& st : spec.stages) {
-        if (st.op == "lut_oob" || st.op == "lut_inband" || st.op == "bimodal_fp4_block32" || st.op == "pfor_tiled") {
+        if (st.op == "lut_oob" || st.op == "lut_inband" || st.op == "bimodal_fp4_block32" || st.op == "pfor_tiled" ||
+            st.op == "trit_pack5") {
             terminal_stage = &st;
         } else if (st.op == "align_pad") {
             align_boundary = std::max<uint32_t>(1, st.boundary_bytes);
@@ -671,7 +775,8 @@ SimReport run_pipeline_simulation(
             auto cit = shared_contexts.find(ckey);
             if (cit != shared_contexts.end()) ctx_vec = &cit->second;
 
-            size_t stride = (elem_W == 4) ? std::max<size_t>(1, static_cast<size_t>(tdp->cols / 2))
+            size_t stride = (elem_W == 2) ? std::max<size_t>(1, static_cast<size_t>(tdp->cols / 4))
+                          : (elem_W == 4) ? std::max<size_t>(1, static_cast<size_t>(tdp->cols / 2))
                                           : std::max<size_t>(1, static_cast<size_t>((tdp->cols * elem_W) / 8));
             stride = std::min(stride, std::max<size_t>(1, blen));
 
@@ -766,6 +871,8 @@ SimReport run_pipeline_simulation(
                 pkt = encode_bimodal_fp4(work.data(), work.size(), *terminal_stage);
             } else if (terminal_stage->op == "pfor_tiled") {
                 pkt = encode_pfor_tiled(work, *terminal_stage);
+            } else if (terminal_stage->op == "trit_pack5") {
+                pkt = encode_trit_pack5(work.data(), work.size());
             } else {
                 throw std::invalid_argument("Unsupported terminal sim op: " + terminal_stage->op);
             }
@@ -797,6 +904,8 @@ SimReport run_pipeline_simulation(
                     dec = decode_bimodal_fp4(pkt, work_len, *terminal_stage);
                 } else if (pkt.codec_kind == 4) {
                     dec = decode_pfor_tiled(pkt, work_len, *terminal_stage);
+                } else if (pkt.codec_kind == 5) {
+                    dec = decode_trit_pack5(pkt, work_len);
                 }
 
                 // Invert pre-conditioning stages in reverse order

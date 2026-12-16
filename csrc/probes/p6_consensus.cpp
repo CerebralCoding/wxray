@@ -53,13 +53,23 @@ uint64_t top_k_escapes_256(const uint64_t counts[256], uint64_t total, size_t k)
 
 void extract_u8_symbols(const TensorDescriptor& td, std::vector<uint8_t>& out) {
     uint32_t W = logical_bit_width(td.dtype);
-    size_t max_read = (W == 4) ? 262144 : ((W == 8) ? 524288 : ((W == 16) ? 1048576 : 2097152));
+    size_t max_read = (W == 2) ? 131072 : ((W == 4) ? 262144 : ((W == 8) ? 524288 : ((W == 16) ? 1048576 : 2097152)));
     size_t read_len = std::min<size_t>(td.byte_length, max_read);
     auto view = MmapArena::instance().acquire(td.shard_path, td.byte_offset, read_len, true);
     const uint8_t* ptr = view.data();
     size_t blen = view.size();
     if (W == 8) {
         out.assign(ptr, ptr + blen);
+    } else if (W == 2) {
+        size_t take = std::min<size_t>(blen, 131072);
+        out.resize(take * 4);
+        for (size_t i = 0; i < take; ++i) {
+            uint8_t b = ptr[i];
+            out[4 * i + 0] = b & 0x03;
+            out[4 * i + 1] = (b >> 2) & 0x03;
+            out[4 * i + 2] = (b >> 4) & 0x03;
+            out[4 * i + 3] = (b >> 6) & 0x03;
+        }
     } else if (W == 4) {
         size_t take = std::min<size_t>(blen, 262144);
         out.resize(take * 2);
@@ -139,8 +149,8 @@ P6ConsensusResult run_probe_p6(
     if (tensors.empty()) return out;
 
     uint32_t orig_W = logical_bit_width(tensors[0].dtype);
-    uint32_t sym_W = (orig_W == 4) ? 4 : 8;
-    uint8_t sym_mask = (sym_W == 4) ? 0x0F : 0xFF;
+    uint32_t sym_W = (orig_W <= 4) ? orig_W : 8;
+    uint8_t sym_mask = (sym_W == 2) ? 0x03 : ((sym_W == 4) ? 0x0F : 0xFF);
 
     // 1. Group by layer for Layer Trajectory & by (layer, role, rows, cols) for MoE Cross-Expert Consensus
     std::map<int32_t, std::vector<const TensorDescriptor*>> by_layer;

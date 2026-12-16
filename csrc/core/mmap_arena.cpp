@@ -133,6 +133,8 @@ void MmapArena::clear() {
 
 uint32_t logical_bit_width(LogicalDType dt) {
     switch (dt) {
+        case LogicalDType::UINT2_PACKED_U8:
+            return 2;
         case LogicalDType::FP4_E2M1_PACKED_U8:
         case LogicalDType::INT4_PACKED_U8:
         case LogicalDType::UINT4_PACKED_U8:
@@ -158,11 +160,13 @@ uint32_t logical_bit_width(LogicalDType dt) {
 
 uint64_t logical_element_count(uint64_t byte_length, LogicalDType dt) {
     uint32_t bits = logical_bit_width(dt);
+    if (bits == 2) return byte_length * 4;
     if (bits == 4) return byte_length * 2;
     return (byte_length * 8) / bits;
 }
 
 LogicalDType parse_logical_dtype(const std::string& s) {
+    if (s == "uint2" || s == "u2" || s == "int2" || s == "ternary2") return LogicalDType::UINT2_PACKED_U8;
     if (s == "e8m0" || s == "e8m0_u8") return LogicalDType::E8M0;
     if (s == "fp4_e2m1" || s == "mxfp4" || s == "nvfp4") return LogicalDType::FP4_E2M1_PACKED_U8;
     if (s == "int4" || s == "q4") return LogicalDType::INT4_PACKED_U8;

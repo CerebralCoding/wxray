@@ -895,6 +895,178 @@ void fse_decode_chunk(const uint8_t* csrc, size_t clen, uint8_t* dst, size_t dle
 }
 
 // ---------------------------------------------------------------------------
+// 3b. Lossless 5-Trit-Per-Byte Base-3 Packing (trit_pack5 & trit_huf0)
+// ---------------------------------------------------------------------------
+// Packs 20 ternary 2-bit symbols (5 raw bytes = 40 bits) into 4 base-243 bytes (32 bits -> 1.60 bpw, -20% RAM).
+// Automatically discovers the <= 3 active 2-bit codepoints per chunk; falls back to mode=0 raw if all 4 appear.
+
+const uint16_t* get_trit5_unpack_lut10(uint8_t s0, uint8_t s1, uint8_t s2) {
+    thread_local uint32_t cached_key = 0xFFFFFFFFU;
+    thread_local uint16_t lut10[256] = {0};
+    uint32_t key = static_cast<uint32_t>(s0) | (static_cast<uint32_t>(s1) << 8) | (static_cast<uint32_t>(s2) << 16);
+    if (key != cached_key) {
+        uint16_t syms[3] = {static_cast<uint16_t>(s0 & 3U), static_cast<uint16_t>(s1 & 3U), static_cast<uint16_t>(s2 & 3U)};
+        for (uint32_t c = 0; c < 243; ++c) {
+            uint32_t t0 = c % 3U;
+            uint32_t t1 = (c / 3U) % 3U;
+            uint32_t t2 = (c / 9U) % 3U;
+            uint32_t t3 = (c / 27U) % 3U;
+            uint32_t t4 = (c / 81U) % 3U;
+            lut10[c] = static_cast<uint16_t>(
+                syms[t0] | (syms[t1] << 2) | (syms[t2] << 4) | (syms[t3] << 6) | (syms[t4] << 8));
+        }
+        for (uint32_t c = 243; c < 256; ++c) lut10[c] = 0;
+        cached_key = key;
+    }
+    return lut10;
+}
+
+std::vector<uint8_t> trit_pack5_encode(const uint8_t* src, size_t len, bool with_huf0) {
+    if (len == 0) return {};
+    if (len < 20) {
+        std::vector<uint8_t> raw(1 + len);
+        raw[0] = 0;
+        std::memcpy(raw.data() + 1, src, len);
+        return raw;
+    }
+
+    uint32_t mask4 = 0;
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t b = src[i];
+        mask4 |= (1U << (b & 3U)) | (1U << ((b >> 2) & 3U)) | (1U << ((b >> 4) & 3U)) | (1U << ((b >> 6) & 3U));
+        if (mask4 == 0x0FU) break;
+    }
+    if (std::popcount(mask4) > 3) {
+        std::vector<uint8_t> raw(1 + len);
+        raw[0] = 0;
+        std::memcpy(raw.data() + 1, src, len);
+        return raw;
+    }
+
+    uint8_t sym_lut[3] = {0, 0, 0};
+    uint8_t code_to_trit[4] = {0, 0, 0, 0};
+    uint8_t n_act = 0;
+    for (uint8_t c = 0; c < 4; ++c) {
+        if ((mask4 >> c) & 1U) {
+            sym_lut[n_act] = c;
+            code_to_trit[c] = n_act;
+            n_act++;
+        }
+    }
+
+    size_t n_grp5 = len / 5;
+    size_t rem = len - n_grp5 * 5;
+    size_t packed_len = n_grp5 * 4;
+    std::vector<uint8_t> trits_packed(packed_len);
+
+    for (size_t g = 0; g < n_grp5; ++g) {
+        const uint8_t* sp = src + g * 5;
+        uint64_t raw40 = static_cast<uint64_t>(sp[0]) |
+                         (static_cast<uint64_t>(sp[1]) << 8) |
+                         (static_cast<uint64_t>(sp[2]) << 16) |
+                         (static_cast<uint64_t>(sp[3]) << 24) |
+                         (static_cast<uint64_t>(sp[4]) << 32);
+        uint8_t* dp = trits_packed.data() + g * 4;
+        for (size_t k = 0; k < 4; ++k) {
+            uint64_t sub10 = (raw40 >> (10 * k)) & 0x3FFULL;
+            uint8_t t0 = code_to_trit[sub10 & 3U];
+            uint8_t t1 = code_to_trit[(sub10 >> 2) & 3U];
+            uint8_t t2 = code_to_trit[(sub10 >> 4) & 3U];
+            uint8_t t3 = code_to_trit[(sub10 >> 6) & 3U];
+            uint8_t t4 = code_to_trit[(sub10 >> 8) & 3U];
+            dp[k] = static_cast<uint8_t>(t0 + 3U * t1 + 9U * t2 + 27U * t3 + 81U * t4);
+        }
+    }
+
+    if (with_huf0 && packed_len >= 64) {
+        std::vector<uint8_t> huf_pay = huf0_encode_raw_plane(trits_packed.data(), packed_len, nullptr);
+        if (4 + rem + huf_pay.size() < 4 + packed_len + rem) {
+            std::vector<uint8_t> out(4 + rem + huf_pay.size());
+            out[0] = 2;  // mode 2 = trit_pack5 + huf0
+            out[1] = sym_lut[0];
+            out[2] = sym_lut[1];
+            out[3] = sym_lut[2];
+            if (rem > 0) std::memcpy(out.data() + 4, src + n_grp5 * 5, rem);
+            std::memcpy(out.data() + 4 + rem, huf_pay.data(), huf_pay.size());
+            return out;
+        }
+    }
+
+    if (4 + packed_len + rem >= len) {
+        std::vector<uint8_t> raw(1 + len);
+        raw[0] = 0;
+        std::memcpy(raw.data() + 1, src, len);
+        return raw;
+    }
+
+    std::vector<uint8_t> out(4 + packed_len + rem);
+    out[0] = 1;  // mode 1 = pure branchless trit_pack5
+    out[1] = sym_lut[0];
+    out[2] = sym_lut[1];
+    out[3] = sym_lut[2];
+    std::memcpy(out.data() + 4, trits_packed.data(), packed_len);
+    if (rem > 0) std::memcpy(out.data() + 4 + packed_len, src + n_grp5 * 5, rem);
+    return out;
+}
+
+void trit_pack5_decode(
+    const uint8_t* csrc,
+    size_t clen,
+    uint8_t* dst,
+    size_t raw_len,
+    uint8_t* wksp_4k,
+    HUF_DTable* local_dtable,
+    std::vector<uint8_t>& scratch_buf) {
+    if (raw_len == 0 || clen == 0) return;
+    uint8_t mode = csrc[0];
+    if (mode == 0) {
+        if (clen < 1 + raw_len) return;
+        std::memcpy(dst, csrc + 1, raw_len);
+        return;
+    }
+
+    if (clen < 4) return;
+    const uint16_t* lut10 = get_trit5_unpack_lut10(csrc[1], csrc[2], csrc[3]);
+    size_t n_grp5 = raw_len / 5;
+    size_t rem = raw_len - n_grp5 * 5;
+    size_t packed_len = n_grp5 * 4;
+    const uint8_t* p_stream = nullptr;
+
+    if (mode == 2) {
+        if (clen <= 4 + rem) return;
+        if (rem > 0) std::memcpy(dst + n_grp5 * 5, csrc + 4, rem);
+        if (scratch_buf.size() < packed_len) scratch_buf.resize(packed_len);
+        huf0_decode_chunk(csrc + 4 + rem, clen - 4 - rem, scratch_buf.data(), packed_len, nullptr, wksp_4k, local_dtable);
+        p_stream = scratch_buf.data();
+    } else {
+        if (clen < 4 + packed_len + rem) return;
+        p_stream = csrc + 4;
+        if (rem > 0) std::memcpy(dst + n_grp5 * 5, csrc + 4 + packed_len, rem);
+    }
+
+    size_t g = 0;
+    // Unrolled loop writing 5 bytes per 4-byte packed group
+    for (; g + 1 < n_grp5; ++g) {
+        const uint8_t* sp = p_stream + g * 4;
+        uint64_t out40 = static_cast<uint64_t>(lut10[sp[0]]) |
+                         (static_cast<uint64_t>(lut10[sp[1]]) << 10) |
+                         (static_cast<uint64_t>(lut10[sp[2]]) << 20) |
+                         (static_cast<uint64_t>(lut10[sp[3]]) << 30);
+        std::memcpy(dst + g * 5, &out40, 5);
+    }
+    for (; g < n_grp5; ++g) {
+        const uint8_t* sp = p_stream + g * 4;
+        uint64_t out40 = static_cast<uint64_t>(lut10[sp[0]]) |
+                         (static_cast<uint64_t>(lut10[sp[1]]) << 10) |
+                         (static_cast<uint64_t>(lut10[sp[2]]) << 20) |
+                         (static_cast<uint64_t>(lut10[sp[3]]) << 30);
+        uint32_t lo32 = static_cast<uint32_t>(out40 & 0xFFFFFFFFULL);
+        std::memcpy(dst + g * 5, &lo32, 4);
+        dst[g * 5 + 4] = static_cast<uint8_t>(out40 >> 32);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 4. Unified Codec Context (handles ZDICT, prefix buffers, and shared HUF)
 // ---------------------------------------------------------------------------
 
@@ -1001,6 +1173,14 @@ std::vector<uint8_t> compress_one_chunk(
         return p4_neon_compress(src, len);
     }
 
+    if (c == "trit_pack5") {
+        return trit_pack5_encode(src, len, false);
+    }
+
+    if (c == "trit_huf0") {
+        return trit_pack5_encode(src, len, true);
+    }
+
     // Zstandard variants (zstd1, zstd3, zstd12, zstd19, zstd_long27)
     size_t bound = ZSTD_compressBound(len);
     std::vector<uint8_t> out(bound);
@@ -1030,6 +1210,7 @@ std::vector<uint8_t> compress_one_chunk(
 struct ThreadDecodeScratch {
     ZSTD_DCtx* zstd_dctx = nullptr;
     std::vector<uint8_t> filter_buf;
+    std::vector<uint8_t> trit_buf;
     std::vector<uint8_t> wksp_16k;
     std::vector<HUF_DTable> local_huf_dtable;
 
@@ -1044,6 +1225,7 @@ struct ThreadDecodeScratch {
     ThreadDecodeScratch(ThreadDecodeScratch&& o) noexcept
         : zstd_dctx(o.zstd_dctx),
           filter_buf(std::move(o.filter_buf)),
+          trit_buf(std::move(o.trit_buf)),
           wksp_16k(std::move(o.wksp_16k)),
           local_huf_dtable(std::move(o.local_huf_dtable)) {
         o.zstd_dctx = nullptr;
@@ -1100,6 +1282,9 @@ void decompress_and_unfilter_one(
         fse_decode_chunk(csrc, clen, codec_dst, raw_len, scratch.wksp_16k.data());
     } else if (c == "turbopfor" || c == "p4_neon") {
         p4_neon_decompress(csrc, clen, codec_dst, raw_len);
+    } else if (c == "trit_pack5" || c == "trit_huf0") {
+        trit_pack5_decode(csrc, clen, codec_dst, raw_len, scratch.wksp_16k.data(), scratch.local_huf_dtable.data(),
+                          scratch.trit_buf);
     } else {
         if (ctx.ddict) {
             ZSTD_decompress_usingDDict(scratch.zstd_dctx, codec_dst, raw_len, csrc, clen, ctx.ddict);
@@ -1167,6 +1352,7 @@ ChunkCorpus build_chunk_corpus(
     uint32_t elem_bits = logical_bit_width(tensors[0].dtype);
 
     auto stride_bytes_for = [&](const TensorDescriptor& td) -> size_t {
+        if (elem_bits == 2) return std::max<size_t>(1, static_cast<size_t>(td.cols / 4));
         if (elem_bits == 4) return std::max<size_t>(1, static_cast<size_t>(td.cols / 2));
         return std::max<size_t>(1, static_cast<size_t>((td.cols * elem_bits) / 8));
     };

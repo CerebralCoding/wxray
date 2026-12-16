@@ -103,7 +103,25 @@ void extract_2d_u8_plane(
     size_t& out_cols) {
     uint32_t W = logical_bit_width(dt);
     constexpr size_t kMaxPlaneElems = 2ULL * 1024 * 1024;
-    if (W == 4) {
+    if (W == 2) {
+        size_t total_elems = byte_len * 4;
+        out_cols = desc_cols > 0 ? static_cast<size_t>(desc_cols) : total_elems;
+        out_rows = std::max<size_t>(1, total_elems / std::max<size_t>(1, out_cols));
+        size_t row_cap = std::max<size_t>(4, kMaxPlaneElems / std::max<size_t>(1, out_cols));
+        out_rows = std::min<size_t>(out_rows, std::min<size_t>(256, row_cap));
+        size_t needed = (out_rows * out_cols) & ~size_t(3);
+        out_rows = std::max<size_t>(1, needed / std::max<size_t>(1, out_cols));
+        needed = out_rows * out_cols;
+        out_buf.resize(needed);
+        size_t n_bytes = std::min(byte_len, needed / 4);
+        for (size_t i = 0; i < n_bytes; ++i) {
+            uint8_t b = ptr[i];
+            out_buf[4 * i + 0] = b & 0x03;
+            out_buf[4 * i + 1] = (b >> 2) & 0x03;
+            out_buf[4 * i + 2] = (b >> 4) & 0x03;
+            out_buf[4 * i + 3] = (b >> 6) & 0x03;
+        }
+    } else if (W == 4) {
         size_t total_elems = byte_len * 2;
         out_cols = desc_cols > 0 ? static_cast<size_t>(desc_cols) : total_elems;
         out_rows = std::max<size_t>(1, total_elems / std::max<size_t>(1, out_cols));
@@ -258,7 +276,7 @@ P4SpatialResult run_probe_p4(
     if (tensors.empty()) return out;
 
     uint32_t orig_W = logical_bit_width(tensors[0].dtype);
-    uint32_t plane_W = (orig_W == 4) ? 4 : 8;
+    uint32_t plane_W = (orig_W <= 4) ? orig_W : 8;
 
     std::vector<P4TensorAccum> accs(tensors.size());
 
@@ -321,7 +339,7 @@ P4SpatialResult run_probe_p4(
             r1_col_modes[c] = exact_mode_u8(counts);
         }
 
-        uint8_t mask = (plane_W == 4) ? 0x0F : 0xFF;
+        uint8_t mask = (plane_W == 2) ? 0x03 : ((plane_W == 4) ? 0x0F : 0xFF);
         for (size_t r = 0; r < rows; ++r) {
             const uint8_t* rp = mat.data() + r * cols;
             uint8_t rm = row_modes[r];
